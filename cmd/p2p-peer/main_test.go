@@ -546,6 +546,71 @@ func TestSelfUpdateCheckDownloadAndChecksumGuard(t *testing.T) {
 	}
 }
 
+func TestAutoMappedPortPersistsAcrossPeerRestart(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "p2p-config.json")
+	makeApp := func(cfg *PeerConfig) *peerApp {
+		t.Helper()
+		app, err := newPeerApp(cfg, peerOptions{disableUDP: true, configPath: configPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		app.peers["home-device"] = newPeerLink(proto.PeerInfo{
+			ID:     "home-device",
+			Name:   "Home-PC",
+			Online: true,
+			Exposed: []proto.ExposedService{
+				{Name: "ssh", Target: "127.0.0.1:22"},
+			},
+		})
+		app.reconcileListeners()
+		return app
+	}
+
+	first := makeApp(&PeerConfig{
+		Server:     "http://127.0.0.1:1/_p2p",
+		DeviceID:   "office-device",
+		DeviceName: "Office-PC",
+		AutoMap:    true,
+	})
+	first.listenMu.Lock()
+	var firstAddr string
+	for addr, h := range first.listeners {
+		if h.spec.ServiceName == "ssh" {
+			firstAddr = addr
+			break
+		}
+	}
+	first.listenMu.Unlock()
+	if firstAddr == "" {
+		first.Close()
+		t.Fatal("initial automatic SSH mapping was not created")
+	}
+	first.Close()
+
+	saved, exists, err := loadConfig(configPath)
+	if err != nil || !exists {
+		t.Fatalf("saved config missing: exists=%v err=%v", exists, err)
+	}
+	if got := saved.AutoPorts["home-device/ssh"]; got != firstAddr {
+		t.Fatalf("saved automatic port=%q, want %q", got, firstAddr)
+	}
+
+	second := makeApp(saved)
+	defer second.Close()
+	second.listenMu.Lock()
+	var secondAddr string
+	for addr, h := range second.listeners {
+		if h.spec.ServiceName == "ssh" {
+			secondAddr = addr
+			break
+		}
+	}
+	second.listenMu.Unlock()
+	if secondAddr != firstAddr {
+		t.Fatalf("automatic SSH mapping changed after restart: first=%s second=%s", firstAddr, secondAddr)
+	}
+}
+
 func TestUDPRebindRotatesPortAndAutoTriggersOnFailures(t *testing.T) {
 	stunAddr := startLocalSTUN(t)
 	st, u, srv := startTestMeshRelay(t)

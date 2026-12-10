@@ -21,7 +21,8 @@ import (
 )
 
 // DefaultServerURL can be overridden at build time via:
-//   -ldflags "-X main.DefaultServerURL=https://your-domain.example.com/_p2p"
+//
+//	-ldflags "-X main.DefaultServerURL=https://your-domain.example.com/_p2p"
 var DefaultServerURL = "http://127.0.0.1:8080/_p2p"
 
 type LocalMapConfig struct {
@@ -40,6 +41,7 @@ type PeerConfig struct {
 	AutoMap     bool                   `json:"auto_map"`
 	Expose      []proto.ExposedService `json:"expose"`
 	Maps        []LocalMapConfig       `json:"maps,omitempty"`
+	AutoPorts   map[string]string      `json:"auto_ports,omitempty"`
 }
 
 func defaultConfigPath() string {
@@ -92,6 +94,11 @@ func saveConfig(path string, cfg *PeerConfig) error {
 		return os.WriteFile(path, data, 0600)
 	}
 	return nil
+}
+
+func isValidAutoPortAddr(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	return err == nil && host == "127.0.0.1" && port != ""
 }
 
 func detectLocalServices() []proto.ExposedService {

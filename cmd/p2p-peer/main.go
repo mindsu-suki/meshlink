@@ -416,6 +416,7 @@ type peerApp struct {
 	listenMu      sync.Mutex
 	listeners     map[string]*activeListenerHandle // localAddr -> handle
 	autoPortCache map[string]string                // "peerID/service" -> localAddr
+	cfgMu         sync.Mutex
 
 	punchMu    sync.Mutex
 	punchChans map[string]chan proto.PunchEvent
@@ -444,6 +445,13 @@ func newPeerApp(cfg *PeerConfig, opts peerOptions) (*peerApp, error) {
 		expMap[s.Target] = s.Target
 	}
 
+	autoPortCache := make(map[string]string)
+	for key, addr := range cfg.AutoPorts {
+		if isValidAutoPortAddr(addr) {
+			autoPortCache[key] = addr
+		}
+	}
+
 	app := &peerApp{
 		cfg:           cfg,
 		opts:          opts,
@@ -457,7 +465,7 @@ func newPeerApp(cfg *PeerConfig, opts peerOptions) (*peerApp, error) {
 		peers:         make(map[string]*peerLink),
 		certToPeer:    make(map[string]string),
 		listeners:     make(map[string]*activeListenerHandle),
-		autoPortCache: make(map[string]string),
+		autoPortCache: autoPortCache,
 		punchChans:    make(map[string]chan proto.PunchEvent),
 		statusWake:    make(chan struct{}, 4),
 		revokedCh:     make(chan string, 1),
@@ -2051,6 +2059,8 @@ func (a *peerApp) reconcileListeners() {
 	// 3. Auto-map online remote peers' exposed services
 	a.listenMu.Lock()
 	defer a.listenMu.Unlock()
+	autoPortChanged := false
+	newAutoSpecs := make(map[string]desiredForward)
 
 	if autoMap {
 		for _, p := range peersCopy {
@@ -2066,7 +2076,7 @@ func (a *peerApp) reconcileListeners() {
 				}
 				var chosen string
 				if prev, ok := a.autoPortCache[key]; ok {
-					if _, taken := desired[prev]; !taken {
+					if a.autoPortAvailableLocked(prev, key, desired) {
 						chosen = prev
 					}
 				}
@@ -2074,14 +2084,19 @@ func (a *peerApp) reconcileListeners() {
 					chosen = a.pickAutoAddrLocked(s.Name, desired)
 				}
 				if chosen != "" {
+					if a.autoPortCache[key] != chosen {
+						autoPortChanged = true
+					}
 					a.autoPortCache[key] = chosen
-					desired[chosen] = desiredForward{
+					spec := desiredForward{
 						LocalAddr:        chosen,
 						TargetDeviceID:   p.ID,
 						TargetDeviceName: p.Name,
 						ServiceName:      s.Name,
 						Auto:             true,
 					}
+					desired[chosen] = spec
+					newAutoSpecs[key] = spec
 					covered[key] = true
 				}
 			}
@@ -2117,6 +2132,54 @@ func (a *peerApp) reconcileListeners() {
 		log.Printf("[map] 本地入口就绪(%s): %s -> %s / %s", tag, addr, spec.TargetDeviceName, spec.ServiceName)
 		go a.acceptLocalLoop(ln, spec)
 	}
+	if autoPortChanged {
+		for key, spec := range newAutoSpecs {
+			addr := a.autoPortCache[key]
+			h, ok := a.listeners[addr]
+			if ok && h.spec == spec {
+				a.persistAutoPortCacheLocked()
+				break
+			}
+		}
+	}
+}
+
+func (a *peerApp) autoPortAvailableLocked(addr, key string, desired map[string]desiredForward) bool {
+	if _, taken := desired[addr]; taken || !isValidAutoPortAddr(addr) {
+		return false
+	}
+	if h, active := a.listeners[addr]; active {
+		return h.spec.Auto && autoPortKey(h.spec) == key
+	}
+	probe, err := net.Listen("tcp", addr)
+	if err != nil {
+		return false
+	}
+	_ = probe.Close()
+	return true
+}
+
+func autoPortKey(spec desiredForward) string {
+	return spec.TargetDeviceID + "/" + spec.ServiceName
+}
+
+func (a *peerApp) persistAutoPortCacheLocked() {
+	if a.opts.configPath == "" {
+		return
+	}
+	autoPorts := make(map[string]string, len(a.autoPortCache))
+	for key, addr := range a.autoPortCache {
+		autoPorts[key] = addr
+	}
+	a.cfgMu.Lock()
+	a.cfg.AutoPorts = autoPorts
+	cfgCopy := *a.cfg
+	cfgCopy.AutoPorts = autoPorts
+	configPath := a.opts.configPath
+	a.cfgMu.Unlock()
+	if err := saveConfig(configPath, &cfgCopy); err != nil {
+		log.Printf("[map] 保存自动映射端口失败: %v", err)
+	}
 }
 
 func (a *peerApp) pickAutoAddrLocked(serviceName string, desired map[string]desiredForward) string {
@@ -2134,7 +2197,7 @@ func (a *peerApp) pickAutoAddrLocked(serviceName string, desired map[string]desi
 			continue
 		}
 		if _, active := a.listeners[addr]; active {
-			return addr
+			continue
 		}
 		probe, err := net.Listen("tcp", addr)
 		if err == nil {
