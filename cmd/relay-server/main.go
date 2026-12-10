@@ -66,6 +66,11 @@ type relayPair struct {
 	pairedCh  chan struct{}
 }
 
+type sseEvent struct {
+	name string
+	data string
+}
+
 type appServer struct {
 	store         *store.Store
 	legacy        *legacyRelay
@@ -79,7 +84,10 @@ type appServer struct {
 	peers  map[string]map[string]*livePeer // userID -> deviceID -> livePeer
 
 	sseMu   sync.Mutex
-	sseSubs map[string]map[chan struct{}]struct{} // userID -> set of notify chans
+	sseSubs map[string]map[chan sseEvent]struct{} // userID -> set of event chans
+
+	speedMu     sync.Mutex
+	activeSpeed map[string]time.Time // userID -> expiration of active speed test
 
 	relayMu sync.Mutex
 	relays  map[string]*relayPair
@@ -101,7 +109,8 @@ func newAppServer(st *store.Store, prefix, legacyToken, downloadDir string, allo
 		downloadDir:   downloadDir,
 		allowRegister: allowRegister,
 		peers:         make(map[string]map[string]*livePeer),
-		sseSubs:       make(map[string]map[chan struct{}]struct{}),
+		sseSubs:       make(map[string]map[chan sseEvent]struct{}),
+		activeSpeed:   make(map[string]time.Time),
 		relays:        make(map[string]*relayPair),
 	}
 }
@@ -198,11 +207,16 @@ func (s *appServer) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *appServer) notifySSE(userID string) {
+	s.emitSSE(userID, "update", "{}")
+}
+
+func (s *appServer) emitSSE(userID, eventName, payload string) {
+	ev := sseEvent{name: eventName, data: payload}
 	s.sseMu.Lock()
 	subs := s.sseSubs[userID]
 	for ch := range subs {
 		select {
-		case ch <- struct{}{}:
+		case ch <- ev:
 		default:
 		}
 	}
@@ -388,6 +402,8 @@ func (s *appServer) handler() http.Handler {
 			s.handleOverview(w, r)
 		case p == "/api/events" && r.Method == http.MethodGet:
 			s.handleSSE(w, r)
+		case p == "/api/speedtest" && r.Method == http.MethodPost:
+			s.handleSpeedTestStart(w, r)
 		case strings.HasPrefix(p, "/api/devices/") && strings.HasSuffix(p, "/repunch") && r.Method == http.MethodPost:
 			id := strings.TrimSuffix(strings.TrimPrefix(p, "/api/devices/"), "/repunch")
 			s.handleDeviceRepunch(w, r, id)
@@ -811,10 +827,10 @@ func (s *appServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ch := make(chan struct{}, 2)
+	ch := make(chan sseEvent, 32)
 	s.sseMu.Lock()
 	if s.sseSubs[u.ID] == nil {
-		s.sseSubs[u.ID] = make(map[chan struct{}]struct{})
+		s.sseSubs[u.ID] = make(map[chan sseEvent]struct{})
 	}
 	s.sseSubs[u.ID][ch] = struct{}{}
 	s.sseMu.Unlock()
@@ -837,14 +853,85 @@ func (s *appServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-ch:
-			_, _ = w.Write([]byte("event: update\ndata: {}\n\n"))
+		case ev := <-ch:
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.name, ev.data)
 			flusher.Flush()
 		case <-tk.C:
 			_, _ = w.Write([]byte(": keepalive\n\n"))
 			flusher.Flush()
 		}
 	}
+}
+
+func (s *appServer) handleSpeedTestStart(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.authUserFromRequest(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	var body struct {
+		SourceDeviceID string `json:"source_device_id"`
+		TargetDeviceID string `json:"target_device_id"`
+		DurationMs     int    `json:"duration_ms"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "无效请求")
+		return
+	}
+	if body.SourceDeviceID == "" || body.TargetDeviceID == "" || body.SourceDeviceID == body.TargetDeviceID {
+		writeErr(w, http.StatusBadRequest, "请选择两台不同的在线设备")
+		return
+	}
+	dur := body.DurationMs
+	if dur <= 0 {
+		dur = 3000
+	}
+	if dur < 1000 {
+		dur = 1000
+	}
+	if dur > 6000 {
+		dur = 6000
+	}
+
+	s.meshMu.RLock()
+	src := s.peers[u.ID][body.SourceDeviceID]
+	dst := s.peers[u.ID][body.TargetDeviceID]
+	s.meshMu.RUnlock()
+	if src == nil || dst == nil {
+		writeErr(w, http.StatusBadRequest, "两端设备必须均处于在线状态")
+		return
+	}
+
+	now := time.Now()
+	s.speedMu.Lock()
+	if exp, busy := s.activeSpeed[u.ID]; busy && now.Before(exp) {
+		s.speedMu.Unlock()
+		writeErr(w, http.StatusConflict, "当前已有测速任务正在进行，请稍候")
+		return
+	}
+	s.activeSpeed[u.ID] = now.Add(time.Duration(dur*2+12000) * time.Millisecond)
+	s.speedMu.Unlock()
+
+	testID := "st_" + randomNonce()
+	if err := src.sendJSON(proto.MeshMsg{
+		Type:           "speed_test_start",
+		SpeedTestID:    testID,
+		TargetDeviceID: dst.deviceID,
+		DurationMs:     dur,
+	}); err != nil {
+		s.speedMu.Lock()
+		delete(s.activeSpeed, u.ID)
+		s.speedMu.Unlock()
+		writeErr(w, http.StatusBadGateway, "向源设备下发测速指令失败")
+		return
+	}
+	log.Printf("[speedtest] user=%s id=%s %s -> %s dur=%dms", u.Username, testID, src.deviceID, dst.deviceID, dur)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"test_id":          testID,
+		"source_device_id": src.deviceID,
+		"target_device_id": dst.deviceID,
+		"duration_ms":      dur,
+	})
 }
 
 func (s *appServer) handleDeviceUpdate(w http.ResponseWriter, r *http.Request, deviceID string) {
@@ -1151,6 +1238,21 @@ func (s *appServer) handleMeshWS(w http.ResponseWriter, r *http.Request) {
 			}
 			s.meshMu.Unlock()
 			s.notifySSE(user.ID)
+
+		case "speed_test_update":
+			if msg.SpeedUpdate == nil {
+				continue
+			}
+			upd := *msg.SpeedUpdate
+			upd.SourceID = dev.ID
+			if upd.Phase == "done" || upd.Phase == "error" {
+				s.speedMu.Lock()
+				delete(s.activeSpeed, user.ID)
+				s.speedMu.Unlock()
+			}
+			if raw, err := json.Marshal(upd); err == nil {
+				s.emitSSE(user.ID, "speedtest", string(raw))
+			}
 
 		case "punch_req":
 			if msg.TargetDeviceID == "" || msg.TargetDeviceID == dev.ID {

@@ -137,6 +137,9 @@ type MeshMsg struct {
 	Peers          []PeerInfo       `json:"peers,omitempty"`
 	Rules          []ForwardRuleDTO `json:"rules,omitempty"`
 	Reason         string           `json:"reason,omitempty"`
+	SpeedTestID    string           `json:"speed_test_id,omitempty"`
+	DurationMs     int              `json:"duration_ms,omitempty"`
+	SpeedUpdate    *SpeedTestUpdate `json:"speed_update,omitempty"`
 }
 
 func streamHMAC(token, target string) []byte {

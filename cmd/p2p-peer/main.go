@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -44,6 +45,7 @@ type peerLink struct {
 	quicRemote  string
 	relaySess   *yamux.Session
 	relayWS     *websocket.Conn
+	relayRTTMs  int
 	failCount   int
 	nextAttempt time.Time
 	punching    bool
@@ -147,6 +149,7 @@ func (pl *peerLink) clearRelay(match *yamux.Session) {
 		oldWS = pl.relayWS
 		pl.relaySess = nil
 		pl.relayWS = nil
+		pl.relayRTTMs = 0
 	}
 	pl.mu.Unlock()
 	if oldSess != nil {
@@ -155,6 +158,22 @@ func (pl *peerLink) clearRelay(match *yamux.Session) {
 	if oldWS != nil {
 		_ = oldWS.Close()
 	}
+}
+
+func (pl *peerLink) setLiveRTT(mode string, ms int) bool {
+	if ms < 1 {
+		ms = 1
+	}
+	pl.mu.Lock()
+	defer pl.mu.Unlock()
+	if mode == "p2p" {
+		changed := pl.quicRTTMs != ms
+		pl.quicRTTMs = ms
+		return changed
+	}
+	changed := pl.relayRTTMs != ms
+	pl.relayRTTMs = ms
+	return changed
 }
 
 func (pl *peerLink) recordPunchFailure() time.Duration {
@@ -201,6 +220,7 @@ func (pl *peerLink) statusSnapshot() proto.LinkStatus {
 	}
 	if mode == "idle" && pl.relaySess != nil && !pl.relaySess.IsClosed() {
 		mode = "relay"
+		rtt = pl.relayRTTMs
 	} else if mode == "idle" && pl.punching {
 		mode = "connecting"
 	}
@@ -514,6 +534,15 @@ func (a *peerApp) handleIncomingStream(rwc io.ReadWriteCloser, peerID, mode stri
 		_ = rwc.Close()
 		return
 	}
+	if svcOrTarget == proto.ServiceBuiltinPing {
+		proto.ServePingStream(rwc)
+		return
+	}
+	if svcOrTarget == proto.ServiceBuiltinSpeed {
+		log.Printf("[%s] 接受来自 %s 的实时链路测速请求", mode, peerID)
+		proto.ServeSpeedStream(rwc)
+		return
+	}
 	localTarget, ok := a.exposedMap[svcOrTarget]
 	if !ok {
 		log.Printf("[%s] 拒绝未在本地白名单的服务请求: %s (peer=%s)", mode, svcOrTarget, peerID)
@@ -671,6 +700,8 @@ func (a *peerApp) runControlLoop(ctx context.Context) error {
 				go a.handleRelayAccept(ctx, msg)
 			case "repunch":
 				a.handleRepunchRequest()
+			case "speed_test_start":
+				go a.runSpeedTest(ctx, msg.SpeedTestID, msg.TargetDeviceID, msg.DurationMs)
 			case "revoked":
 				revokedReason = msg.Reason
 				if revokedReason == "" {
@@ -789,8 +820,10 @@ func (a *peerApp) runSTUNLoop(stopCh <-chan struct{}) {
 func (a *peerApp) runPingAndMaintainLoop(ctx context.Context, stopCh <-chan struct{}) {
 	pingTk := time.NewTicker(20 * time.Second)
 	maintTk := time.NewTicker(15 * time.Second)
+	rttTk := time.NewTicker(8 * time.Second)
 	defer pingTk.Stop()
 	defer maintTk.Stop()
+	defer rttTk.Stop()
 	for {
 		select {
 		case <-stopCh:
@@ -803,6 +836,121 @@ func (a *peerApp) runPingAndMaintainLoop(ctx context.Context, stopCh <-chan stru
 			}
 		case <-maintTk.C:
 			a.maintainLinks(ctx)
+		case <-rttTk.C:
+			go a.probeActiveLinksRTT(ctx)
+		}
+	}
+}
+
+func (a *peerApp) probeActiveLinksRTT(ctx context.Context) {
+	a.meshMu.RLock()
+	var peers []*peerLink
+	for id, pl := range a.peers {
+		if a.cfg.DeviceID < id {
+			peers = append(peers, pl)
+		}
+	}
+	a.meshMu.RUnlock()
+
+	anyChanged := false
+	for _, pl := range peers {
+		if ctx.Err() != nil {
+			return
+		}
+		if qc := pl.getQUIC(); qc != nil {
+			pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			st, err := qc.OpenStreamSync(pctx)
+			cancel()
+			if err == nil {
+				_ = st.SetDeadline(time.Now().Add(3 * time.Second))
+				if err := proto.WriteStreamHeader(st, a.getAccountKey(), proto.ServiceBuiltinPing); err == nil {
+					if d, err := proto.MeasureStreamPing(st); err == nil {
+						ms := int(math.Round(float64(d.Microseconds()) / 1000.0))
+						if pl.setLiveRTT("p2p", ms) {
+							anyChanged = true
+						}
+					}
+				} else {
+					_ = st.Close()
+				}
+			}
+			continue
+		}
+		if sess := pl.getRelay(); sess != nil {
+			st, err := sess.OpenStream()
+			if err == nil {
+				_ = st.SetDeadline(time.Now().Add(3 * time.Second))
+				if err := proto.WriteStreamHeader(st, a.getAccountKey(), proto.ServiceBuiltinPing); err == nil {
+					if d, err := proto.MeasureStreamPing(st); err == nil {
+						ms := int(math.Round(float64(d.Microseconds()) / 1000.0))
+						if pl.setLiveRTT("relay", ms) {
+							anyChanged = true
+						}
+					}
+				} else {
+					_ = st.Close()
+				}
+			}
+		}
+	}
+	if anyChanged {
+		a.triggerStatusReport()
+	}
+}
+
+func (a *peerApp) runSpeedTest(ctx context.Context, testID, targetID string, durationMs int) {
+	if testID == "" || targetID == "" {
+		return
+	}
+	if durationMs <= 0 {
+		durationMs = 3000
+	}
+	emit := func(u proto.SpeedTestUpdate) {
+		_ = a.sendControl(proto.MeshMsg{
+			Type:        "speed_test_update",
+			SpeedUpdate: &u,
+		})
+	}
+
+	st, modeLabel, err := a.openStreamToPeer(targetID, proto.ServiceBuiltinSpeed)
+	if err != nil {
+		emit(proto.SpeedTestUpdate{
+			TestID:   testID,
+			SourceID: a.cfg.DeviceID,
+			TargetID: targetID,
+			Phase:    "error",
+			Error:    err.Error(),
+			TS:       time.Now().UnixMilli(),
+		})
+		return
+	}
+	modeCode := "relay"
+	if strings.Contains(modeLabel, "P2P") {
+		modeCode = "p2p"
+	}
+
+	log.Printf("[speedtest] 开始测速 -> %s [%s] (%dms/阶段)", targetID, modeLabel, durationMs)
+	tctx, cancel := context.WithTimeout(ctx, time.Duration(durationMs*2+12000)*time.Millisecond)
+	defer cancel()
+	final := proto.RunSpeedTestClient(
+		tctx,
+		st,
+		testID,
+		a.cfg.DeviceID,
+		targetID,
+		modeCode,
+		time.Duration(durationMs)*time.Millisecond,
+		emit,
+	)
+	if final.Phase == "done" {
+		log.Printf("[speedtest] 测速完成 -> %s [%s] RTT=%.1fms(抖动%.1fms) 上传=%.2fMbps 下载=%.2fMbps",
+			targetID, modeLabel, final.RTTMs, final.JitterMs, final.UploadMbps, final.DownloadMbps)
+		a.meshMu.RLock()
+		pl := a.peers[targetID]
+		a.meshMu.RUnlock()
+		if pl != nil && final.RTTMs > 0 {
+			pl.setLiveRTT(modeCode, int(math.Round(final.RTTMs)))
+			a.triggerStatusReport()
 		}
 	}
 }

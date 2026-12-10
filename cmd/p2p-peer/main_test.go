@@ -427,4 +427,32 @@ func TestEndToEndUnifiedPeerP2PAndRelayFallback(t *testing.T) {
 	if stCA.Mode != "relay" {
 		t.Fatalf("expected relay mode for UDP-blocked Peer C, got %+v", stCA)
 	}
+
+	// Verify live RTT probe + end-to-end speed test over P2P (A -> B) and Relay (C -> A)
+	appA.probeActiveLinksRTT(ctx)
+	stP2P, modeP2P, err := appA.openStreamToPeer(devB.ID, proto.ServiceBuiltinSpeed)
+	if err != nil {
+		t.Fatalf("open P2P speed stream failed: %v", err)
+	}
+	if modeP2P != "P2P 直连" {
+		t.Fatalf("expected P2P speed stream, got %s", modeP2P)
+	}
+	resP2P := proto.RunSpeedTestClient(ctx, stP2P, "t_p2p", devA.ID, devB.ID, "p2p", 600*time.Millisecond, func(proto.SpeedTestUpdate) {})
+	if resP2P.Phase != "done" || resP2P.UploadMbps <= 0 || resP2P.DownloadMbps <= 0 {
+		t.Fatalf("P2P speedtest failed: %+v", resP2P)
+	}
+	t.Logf("E2E P2P speedtest: rtt=%.1fms ul=%.1fMbps dl=%.1fMbps", resP2P.RTTMs, resP2P.UploadMbps, resP2P.DownloadMbps)
+
+	stRel, modeRel, err := appC.openStreamToPeer(devA.ID, proto.ServiceBuiltinSpeed)
+	if err != nil {
+		t.Fatalf("open Relay speed stream failed: %v", err)
+	}
+	if modeRel != "443 WSS 中转" {
+		t.Fatalf("expected Relay speed stream, got %s", modeRel)
+	}
+	resRel := proto.RunSpeedTestClient(ctx, stRel, "t_rel", devC.ID, devA.ID, "relay", 600*time.Millisecond, func(proto.SpeedTestUpdate) {})
+	if resRel.Phase != "done" || resRel.UploadMbps <= 0 || resRel.DownloadMbps <= 0 {
+		t.Fatalf("Relay speedtest failed: %+v", resRel)
+	}
+	t.Logf("E2E Relay speedtest: rtt=%.1fms ul=%.1fMbps dl=%.1fMbps", resRel.RTTMs, resRel.UploadMbps, resRel.DownloadMbps)
 }

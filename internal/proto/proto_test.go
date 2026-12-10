@@ -173,3 +173,42 @@ func TestMuxPacketConnSTUNAndMTLSQUIC(t *testing.T) {
 		t.Fatalf("unexpected response: %q", string(resp))
 	}
 }
+
+func TestSpeedTestAndPingProtocol(t *testing.T) {
+	// 1. Ping stream
+	p1, p2 := net.Pipe()
+	go ServePingStream(p2)
+	d, err := MeasureStreamPing(p1)
+	if err != nil || d <= 0 {
+		t.Fatalf("MeasureStreamPing failed: d=%v err=%v", d, err)
+	}
+
+	// 2. Full bidirectional speed test
+	s1, s2 := net.Pipe()
+	go ServeSpeedStream(s2)
+
+	var phases []string
+	final := RunSpeedTestClient(
+		context.Background(),
+		s1,
+		"st_test",
+		"devA",
+		"devB",
+		"p2p",
+		600*time.Millisecond,
+		func(u SpeedTestUpdate) {
+			phases = append(phases, u.Phase)
+		},
+	)
+	if final.Phase != "done" {
+		t.Fatalf("expected phase=done, got %+v", final)
+	}
+	if final.UploadMbps <= 0 || final.DownloadMbps <= 0 || final.BytesSent <= 0 || final.BytesRecv <= 0 {
+		t.Fatalf("expected positive throughput, got %+v", final)
+	}
+	if len(phases) < 6 {
+		t.Fatalf("expected streaming progress updates, got %d (%v)", len(phases), phases)
+	}
+	t.Logf("speedtest ok: rtt=%.2fms ul=%.1fMbps dl=%.1fMbps updates=%d",
+		final.RTTMs, final.UploadMbps, final.DownloadMbps, len(phases))
+}
