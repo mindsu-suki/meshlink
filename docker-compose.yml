@@ -1,0 +1,17 @@
+services:
+  meshlink:
+    build:
+      context: .
+      args:
+        # Optional: bake your public relay URL into prebuilt client binaries served in the Web UI
+        SERVER_URL: ${SERVER_URL:-https://example.com/_p2p}
+    container_name: meshlink-relay
+    restart: unless-stopped
+    mem_limit: 128m
+    pids_limit: 256
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/data

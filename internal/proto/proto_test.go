@@ -1,0 +1,175 @@
+package proto
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/quic-go/quic-go"
+)
+
+func TestStreamHeaderAuth(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteStreamHeader(&buf, "secret-token", "127.0.0.1:22"); err != nil {
+		t.Fatal(err)
+	}
+	target, err := ReadStreamHeader(bytes.NewReader(buf.Bytes()), "secret-token")
+	if err != nil {
+		t.Fatalf("expected success, got %v", err)
+	}
+	if target != "127.0.0.1:22" {
+		t.Fatalf("got target %q", target)
+	}
+	if _, err := ReadStreamHeader(bytes.NewReader(buf.Bytes()), "wrong-token"); err == nil {
+		t.Fatal("expected auth failure for wrong token")
+	}
+}
+
+func TestMuxPacketConnSTUNAndMTLSQUIC(t *testing.T) {
+	token := "test-token-123"
+
+	// 1. Client-side MuxPacketConn BEFORE tr.Dial (no Listen) must still succeed STUN
+	rawClient, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	muxClient := NewMuxPacketConn(rawClient, token)
+	defer muxClient.Close()
+	trClient := &quic.Transport{Conn: muxClient}
+	defer trClient.Close()
+
+	clientPub, summary, err := muxClient.ProbeNATMapping(nil, 3*time.Second)
+	if err != nil || clientPub == "" {
+		t.Fatalf("client-mode STUN failed: addr=%q err=%v", clientPub, err)
+	}
+	t.Logf("client-mode STUN ok: %s [%s]", clientPub, summary)
+
+	// 2. Agent-side MuxPacketConn WITH active tr.Listen must still succeed STUN
+	rawAgent, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	muxAgent := NewMuxPacketConn(rawAgent, token)
+	defer muxAgent.Close()
+	trAgent := &quic.Transport{Conn: muxAgent}
+	defer trAgent.Close()
+
+	agentCert, agentCertHex, err := GenerateSelfSignedCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientCert, clientCertHex, err := GenerateSelfSignedCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rogueCert, _, err := GenerateSelfSignedCert()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ql, err := trAgent.Listen(ServerTLSConfig(agentCert, func() string { return clientCertHex }), &quic.Config{
+		KeepAlivePeriod: 10 * time.Second,
+		MaxIdleTimeout:  30 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ql.Close()
+
+	agentPub, err := muxAgent.DiscoverPublicUDP(nil, 3*time.Second)
+	if err != nil || agentPub == "" {
+		t.Fatalf("agent-mode STUN failed: addr=%q err=%v", agentPub, err)
+	}
+	t.Logf("agent-mode STUN ok: %s", agentPub)
+
+	// Start agent accept loop to track accepted connections
+	acceptedCount := 0
+	go func() {
+		for {
+			conn, err := ql.Accept(context.Background())
+			if err != nil {
+				return
+			}
+			acceptedCount++
+			go func(c quic.Connection) {
+				st, err := c.AcceptStream(context.Background())
+				if err != nil {
+					return
+				}
+				defer st.Close()
+				target, err := ReadStreamHeader(st, token)
+				if err != nil {
+					return
+				}
+				_, _ = st.Write([]byte("echo:" + target))
+			}(conn)
+		}
+	}()
+
+	// 3. Test punch packet interception while QUIC is listening
+	muxAgent.SetPunchNonce("nonce1")
+	agentLocal := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: rawAgent.LocalAddr().(*net.UDPAddr).Port}
+	if _, err := muxClient.WriteUDP(MakePunchPacket(token, "nonce1"), agentLocal); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-muxAgent.PunchEvents():
+		if ev.Nonce != "nonce1" || ev.Addr == nil {
+			t.Fatalf("unexpected punch event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("agent did not receive punch packet")
+	}
+
+	// 4. Test unauthorized rogue client is REJECTED by server mTLS
+	rawRogue, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	muxRogue := NewMuxPacketConn(rawRogue, token)
+	defer muxRogue.Close()
+	trRogue := &quic.Transport{Conn: muxRogue}
+	defer trRogue.Close()
+
+	ctxRogue, cancelRogue := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelRogue()
+	if conn, err := trRogue.Dial(ctxRogue, agentLocal, ClientTLSConfig(rogueCert, agentCertHex), nil); err == nil {
+		// In TLS 1.3 QUIC, client Dial can return before server finishes verifying client cert.
+		// Server MUST immediately reject and close the connection with CRYPTO_ERROR.
+		select {
+		case <-conn.Context().Done():
+			t.Logf("rogue client rejected as expected: %v", context.Cause(conn.Context()))
+		case <-time.After(1 * time.Second):
+			_ = conn.CloseWithError(0, "timeout")
+			t.Fatal("rogue client connection was NOT closed by server mTLS")
+		}
+	}
+	if acceptedCount != 0 {
+		t.Fatalf("server accepted %d unauthorized connection(s)", acceptedCount)
+	}
+
+	// 5. Test authorized client succeeds mTLS QUIC + echo stream
+	ctxOK, cancelOK := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelOK()
+	conn, err := trClient.Dial(ctxOK, agentLocal, ClientTLSConfig(clientCert, agentCertHex), nil)
+	if err != nil {
+		t.Fatalf("authorized mTLS QUIC dial failed: %v", err)
+	}
+	defer conn.CloseWithError(0, "done")
+
+	st, err := conn.OpenStreamSync(ctxOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteStreamHeader(st, token, "127.0.0.1:22"); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	resp, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(resp) != "echo:127.0.0.1:22" {
+		t.Fatalf("unexpected response: %q", string(resp))
+	}
+}

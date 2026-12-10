@@ -1,0 +1,7 @@
+.env
+data/
+dist/
+p2p-config.json
+*.exe
+*.log
+.DS_Store

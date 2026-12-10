@@ -1,0 +1,306 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mindsu-suki/meshlink/internal/proto"
+	"github.com/mindsu-suki/meshlink/internal/store"
+
+	"github.com/gorilla/websocket"
+	"github.com/hashicorp/yamux"
+)
+
+func newTestServer(t *testing.T) (*appServer, *httptest.Server, string) {
+	t.Helper()
+	dir := t.TempDir()
+	dlDir := filepath.Join(dir, "dl")
+	_ = os.MkdirAll(dlDir, 0755)
+	_ = os.WriteFile(filepath.Join(dlDir, "p2p-peer-linux-amd64"), []byte("fake-elf-binary"), 0644)
+
+	st, err := store.Open(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.EnsureInitialAdmin("admin", "adminpass123"); err != nil {
+		t.Fatal(err)
+	}
+	srv := newAppServer(st, "/_p2p", "legacy-secret", dlDir, false)
+	srv.legacy.pingInterval = 150 * time.Millisecond
+	ts := httptest.NewServer(srv.handler())
+	t.Cleanup(ts.Close)
+	return srv, ts, ts.URL + "/_p2p"
+}
+
+func TestLegacyAuthAndTunnelCompat(t *testing.T) {
+	_, _, base := newTestServer(t)
+
+	resp, err := http.Get(base + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth healthz got %d want 401", resp.StatusCode)
+	}
+
+	req, _ := http.NewRequest("GET", base+"/healthz", nil)
+	req.Header.Set("Authorization", "Bearer legacy-secret")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("legacy bearer healthz got %d want 200", resp.StatusCode)
+	}
+}
+
+func TestWebUIAuthDeviceLimitAndDownloads(t *testing.T) {
+	_, _, base := newTestServer(t)
+
+	// 1. Web UI HTML loads
+	resp, err := http.Get(base + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "MeshLink") {
+		t.Fatalf("unexpected UI response status=%d", resp.StatusCode)
+	}
+
+	// 2. Public register must be forbidden
+	resp, err = http.Post(base+"/api/auth/register", "application/json", strings.NewReader(`{"username":"stranger","password":"password123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("register got %d want 403", resp.StatusCode)
+	}
+
+	// 3. Login as admin and capture session cookie
+	resp, err = http.Post(base+"/api/auth/login", "application/json", strings.NewReader(`{"username":"admin","password":"adminpass123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := resp.Cookies()
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(cookies) == 0 {
+		t.Fatalf("login failed status=%d cookies=%d", resp.StatusCode, len(cookies))
+	}
+	sessCookie := cookies[0]
+
+	// 4. Downloads list + signed token download
+	req, _ := http.NewRequest("GET", base+"/api/downloads", nil)
+	req.AddCookie(sessCookie)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dlList struct {
+		Files         []map[string]any `json:"files"`
+		DownloadToken string           `json:"download_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&dlList)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(dlList.Files) != 1 || dlList.DownloadToken == "" {
+		t.Fatalf("unexpected downloads list: %+v", dlList)
+	}
+
+	// Unauthenticated download rejected
+	resp, _ = http.Get(base + "/api/downloads/p2p-peer-linux-amd64")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth download got %d want 401", resp.StatusCode)
+	}
+
+	// Signed token download succeeds without cookie (for Linux curl)
+	resp, err = http.Get(base + "/api/downloads/p2p-peer-linux-amd64?dt=" + dlList.DownloadToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlBytes, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(dlBytes) != "fake-elf-binary" {
+		t.Fatalf("signed download failed status=%d body=%q", resp.StatusCode, string(dlBytes))
+	}
+
+	// 5. Device direct login enforces 5-device cap
+	for i := 0; i < 5; i++ {
+		payload, _ := json.Marshal(map[string]string{
+			"username": "admin",
+			"password": "adminpass123",
+			"name":     "Node-" + string(rune('1'+i)),
+			"os":       "linux",
+			"arch":     "amd64",
+		})
+		resp, err := http.Post(base+"/api/device/login", "application/json", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("device %d bind failed status=%d", i+1, resp.StatusCode)
+		}
+	}
+	resp, _ = http.Post(base+"/api/device/login", "application/json", strings.NewReader(`{"username":"admin","password":"adminpass123","name":"Node-6","os":"linux","arch":"amd64"}`))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("6th device got %d want 409", resp.StatusCode)
+	}
+}
+
+func TestMeshPairRelayBidirectional(t *testing.T) {
+	srv, _, base := newTestServer(t)
+	wsBase := "ws" + strings.TrimPrefix(base, "http")
+
+	u, err := srv.store.AuthenticateUser("admin", "adminpass123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devA, tokA, accKey, err := srv.store.BindDevice(u.ID, "Home", "windows", "amd64", "1.1.1.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devB, tokB, _, err := srv.store.BindDevice(u.ID, "Office", "linux", "amd64", "2.2.2.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hdrA := http.Header{"Authorization": []string{"Bearer " + tokA}}
+	hdrB := http.Header{"Authorization": []string{"Bearer " + tokB}}
+
+	wsCtrlA, _, err := websocket.DefaultDialer.Dial(wsBase+"/api/mesh/ws", hdrA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsCtrlA.Close()
+	wsCtrlB, _, err := websocket.DefaultDialer.Dial(wsBase+"/api/mesh/ws", hdrB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsCtrlB.Close()
+
+	// Drain initial mesh_state messages asynchronously while waiting for relay_accept on B
+	bReadyCh := make(chan struct{})
+	acceptCh := make(chan proto.MeshMsg, 1)
+	go func() {
+		readyClosed := false
+		for {
+			var m proto.MeshMsg
+			if err := wsCtrlB.ReadJSON(&m); err != nil {
+				return
+			}
+			if m.Type == "mesh_state" && !readyClosed {
+				close(bReadyCh)
+				readyClosed = true
+			}
+			if m.Type == "relay_accept" {
+				acceptCh <- m
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-bReadyCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("B did not receive initial mesh_state")
+	}
+
+	sid := "test-pair-session-123"
+	if err := wsCtrlA.WriteJSON(proto.MeshMsg{
+		Type:           "relay_open",
+		TargetDeviceID: devB.ID,
+		SessionID:      sid,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case m := <-acceptCh:
+		if m.FromDeviceID != devA.ID || m.SessionID != sid {
+			t.Fatalf("unexpected relay_accept: %+v", m)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not receive relay_accept on B")
+	}
+
+	// Pair both sides over /api/mesh/relay
+	wsRelA, _, err := websocket.DefaultDialer.Dial(wsBase+"/api/mesh/relay?sid="+sid, hdrA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsRelA.Close()
+
+	wsRelB, _, err := websocket.DefaultDialer.Dial(wsBase+"/api/mesh/relay?sid="+sid, hdrB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsRelB.Close()
+
+	for name, ws := range map[string]*websocket.Conn{"A": wsRelA, "B": wsRelB} {
+		mt, data, err := ws.ReadMessage()
+		if err != nil || mt != websocket.TextMessage || string(data) != proto.TunnelReady {
+			t.Fatalf("%s ready failed: mt=%d data=%q err=%v", name, mt, string(data), err)
+		}
+	}
+
+	sessA, err := yamux.Client(proto.NewWSConn(wsRelA), yamux.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessA.Close()
+	sessB, err := yamux.Server(proto.NewWSConn(wsRelB), yamux.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sessB.Close()
+
+	// Verify BOTH directions work over the same yamux session (A->B and B->A)
+	echoLoop := func(s *yamux.Session, prefix string) {
+		for {
+			st, err := s.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func(rwc io.ReadWriteCloser) {
+				defer rwc.Close()
+				svc, err := proto.ReadStreamHeader(rwc, accKey)
+				if err != nil {
+					return
+				}
+				_, _ = rwc.Write([]byte(prefix + ":" + svc))
+			}(st)
+		}
+	}
+	go echoLoop(sessA, "fromA")
+	go echoLoop(sessB, "fromB")
+
+	checkDir := func(opener *yamux.Session, svc, want string) {
+		st, err := opener.OpenStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := proto.WriteStreamHeader(st, accKey, svc); err != nil {
+			t.Fatal(err)
+		}
+		_ = st.Close()
+		got, err := io.ReadAll(st)
+		if err != nil || string(got) != want {
+			t.Fatalf("got %q want %q err=%v", string(got), want, err)
+		}
+	}
+	checkDir(sessA, "ssh", "fromB:ssh")
+	checkDir(sessB, "rdp", "fromA:rdp")
+}
