@@ -599,79 +599,117 @@ tbody tr.selected { background: var(--relay-tint); }
 .tunnel-addr { font-weight: 600; font-size: 13px; }
 .tunnel-meta { font-size: 12px; color: var(--ink-2); }
 
-/* Local entry route cards */
-.entry-list {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  padding: 14px 16px 16px;
-}
-.entry-card {
+/* Table Local Access Entries */
+.tbl-entries {
   display: flex;
-  align-items: stretch;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 245px;
+}
+.tbl-entry {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
-  gap: 14px;
-  min-width: 0;
-  padding: 14px;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
   border: 1px solid var(--line);
-  border-radius: 10px;
   background: var(--ground);
 }
-.entry-card-main { min-width: 0; }
-.entry-card-kicker {
+.tbl-entry-main {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-bottom: 6px;
-  color: var(--ink-2);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.tbl-entry-dest {
   font-size: 12px;
+  color: var(--ink-2);
+  white-space: nowrap;
 }
-.entry-card-kicker strong { color: var(--ink); font-weight: 600; }
-.entry-card-address {
-  color: var(--ink);
+.tbl-entry-more {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  padding-left: 2px;
+}
+.entry-addr-btn {
   font-family: var(--mono);
-  font-size: 17px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-  line-height: 1.25;
-  word-break: break-all;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  padding: 1px 4px;
+  margin: -1px -4px;
+  border-radius: 5px;
+  transition: background 0.12s ease, color 0.12s ease;
 }
-.entry-card-route {
+.entry-addr-btn:hover { background: var(--subtle); color: var(--relay); }
+
+/* Drawer Entry Cards */
+.entry-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.entry-item {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--ground);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.entry-item-row {
   display: flex;
   align-items: center;
-  gap: 5px;
-  margin-top: 7px;
-  color: var(--ink-2);
-  font-size: 12.5px;
-  min-width: 0;
-}
-.entry-card-route strong { color: var(--ink); font-weight: 600; }
-.entry-card-side {
-  display: flex;
-  align-items: flex-end;
-  flex-direction: column;
   justify-content: space-between;
-  gap: 9px;
-  flex-shrink: 0;
+  gap: 8px;
 }
-.entry-card-tags { display: flex; align-items: center; gap: 5px; }
-.entry-card-copy { min-width: 70px; }
-.entry-empty {
-  grid-column: 1 / -1;
-  padding: 20px 8px 22px;
+.entry-dest {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
   color: var(--ink-2);
-  text-align: center;
-  font-size: 13px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
-.mini-entry { min-width: 150px; }
-.mini-entry-address { font-family: var(--mono); font-size: 12.5px; font-variant-numeric: tabular-nums; }
-.mini-entry-target { color: var(--ink-2); font-size: 11.5px; margin-top: 3px; }
-@media (max-width: 820px) {
-  .entry-list { grid-template-columns: 1fr; }
+.entry-dest strong { color: var(--ink); font-weight: 500; }
+
+/* Rules Page Grouped Active Routes */
+.route-group { border-bottom: 1px solid var(--line); }
+.route-group:last-child { border-bottom: none; }
+.route-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 16px;
+  background: var(--ground);
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--ink-2);
 }
-@media (max-width: 560px) {
-  .entry-card { align-items: flex-start; flex-direction: column; }
-  .entry-card-side { align-items: flex-start; flex-direction: row; width: 100%; }
+.route-group-who { display: inline-flex; align-items: center; gap: 7px; }
+.route-group-who strong { color: var(--ink); font-weight: 600; }
+.route-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--line);
+  transition: background 0.12s ease;
+}
+.route-row:last-child { border-bottom: none; }
+.route-row:hover { background: var(--ground); }
+.route-main { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+.route-side { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+@media (max-width: 680px) {
+  .route-row { flex-direction: column; align-items: flex-start; gap: 8px; }
+  .route-side { width: 100%; justify-content: space-between; }
 }
 
 /* Inline Rule Builder */
@@ -1107,7 +1145,7 @@ tbody tr.selected { background: var(--relay-tint); }
                 <th>公网地址与 NAT</th>
                 <th>互联链路</th>
                 <th>暴露服务</th>
-                <th>本机入口</th>
+                <th>本机访问入口</th>
                 <th style="text-align:right;">详情</th>
               </tr>
             </thead>
@@ -1167,11 +1205,11 @@ tbody tr.selected { background: var(--relay-tint); }
       <section class="section-block">
         <div class="section-head">
           <div>
-            <div class="section-title">连接入口</div>
-            <div class="section-sub">在“使用设备”上打开连接地址，流量会送到右侧标出的目标设备服务。入口只在对应客户端在线时可用。</div>
+            <div class="section-title">当前活跃的连接入口</div>
+            <div class="section-sub">按所在设备分组展示本机监听端口；点击地址可复制 IP:端口，右侧按钮可复制对应连接命令</div>
           </div>
         </div>
-        <div id="activeListenersBody" class="entry-list"></div>
+        <div id="activeListenersBody"></div>
       </section>
     </main>
 
@@ -1553,9 +1591,9 @@ tbody tr.selected { background: var(--relay-tint); }
     const parts = (l.local_addr || '').split(':');
     const port = parts[parts.length - 1];
     const svc = (l.service_name || '').toLowerCase();
-    if (svc.includes('ssh')) return { cmd: 'ssh -p ' + port + ' <用户名>@127.0.0.1', label: 'SSH 命令' };
-    if (svc.includes('rdp')) return { cmd: 'mstsc /v:127.0.0.1:' + port, label: '远程桌面命令' };
-    return { cmd: l.local_addr, label: l.local_addr };
+    if (svc.includes('ssh')) return { cmd: 'ssh -p ' + port + ' <用户名>@127.0.0.1', label: 'SSH 命令', btnText: '复制 SSH' };
+    if (svc.includes('rdp')) return { cmd: 'mstsc /v:127.0.0.1:' + port, label: '远程桌面命令', btnText: '复制 RDP' };
+    return { cmd: l.local_addr, label: l.local_addr, btnText: '复制地址' };
   }
 
   function listenerModeTag(l) {
@@ -1563,29 +1601,6 @@ tbody tr.selected { background: var(--relay-tint); }
     if (l.mode === 'relay') return '<span class="tag tag-relay">443 中转</span>';
     if (l.mode === 'connecting') return '<span class="tag tag-warn">连接中</span>';
     return '<span class="tag">待连接</span>';
-  }
-
-  function listenerOriginTag(l) {
-    return '<span class="tag">' + (l.auto ? '自动分配' : '固定规则') + '</span>';
-  }
-
-  function listenerTarget(l) {
-    return esc(l.target_device_name || l.target_device_id) + ' / <span class="mono">' + esc(l.service_name) + '</span>';
-  }
-
-  function entryCardHtml(dev, l) {
-    const cp = smartCmd(l);
-    return `<article class="entry-card">
-      <div class="entry-card-main">
-        <div class="entry-card-kicker"><span class="dot dot-on"></span><strong>${esc(dev.name)}</strong><span>上使用</span></div>
-        <div class="entry-card-address">${esc(l.local_addr)}</div>
-        <div class="entry-card-route"><span>送往</span><strong>${listenerTarget(l)}</strong></div>
-      </div>
-      <div class="entry-card-side">
-        <div class="entry-card-tags">${listenerOriginTag(l)}${listenerModeTag(l)}</div>
-        <button class="btn btn-sm entry-card-copy" data-al-copy="${esc(cp.cmd)}" data-al-lbl="${esc(cp.label)}" type="button">${ICONS.copy}复制</button>
-      </div>
-    </article>`;
   }
 
   function natTag(nat) {
@@ -1927,16 +1942,22 @@ tbody tr.selected { background: var(--relay-tint); }
 
       let localEntry = '<span class="faint">-</span>';
       if (d.online && d.listeners && d.listeners.length) {
-        const first = d.listeners[0];
-        const cp = smartCmd(first);
-        const extra = d.listeners.length > 1 ? ` <span class="faint">+${d.listeners.length - 1}</span>` : '';
-        localEntry = `<div style="display:flex;align-items:center;gap:6px;">
-          <div class="mini-entry">
-            <div class="mini-entry-address">${esc(first.local_addr)}</div>
-            <div class="mini-entry-target">→ ${listenerTarget(first)}</div>
-          </div>
-          <button class="btn btn-sm" data-quick-copy="${esc(cp.cmd)}" data-quick-lbl="${esc(cp.label)}" type="button">${ICONS.copy}复制</button>${extra}
-        </div>`;
+        const shown = d.listeners.slice(0, 2);
+        const itemsHtml = shown.map(l => {
+          const cp = smartCmd(l);
+          const target = l.target_device_name || l.target_device_id;
+          return `<div class="tbl-entry">
+            <div class="tbl-entry-main">
+              <span class="tag mono">${esc(l.service_name)}</span>
+              <button class="entry-addr-btn" data-quick-copy="${esc(l.local_addr)}" data-quick-lbl="${esc(l.local_addr)}" title="点击复制本机地址" type="button">${esc(l.local_addr)}</button>
+              <span class="tbl-entry-dest">→ ${esc(target)}</span>
+            </div>
+            <button class="btn btn-sm" data-quick-copy="${esc(cp.cmd)}" data-quick-lbl="${esc(cp.label)}" title="${esc(cp.cmd)}" type="button">${ICONS.copy}${cp.btnText}</button>
+          </div>`;
+        }).join('');
+        const moreHtml = d.listeners.length > 2
+          ? `<div class="tbl-entry-more">还有 ${d.listeners.length - 2} 个入口，点击行查看全部</div>` : '';
+        localEntry = `<div class="tbl-entries">${itemsHtml}${moreHtml}</div>`;
       }
 
       return `<tr class="clickable${sel}" data-row-id="${esc(d.id)}">
@@ -2007,8 +2028,28 @@ tbody tr.selected { background: var(--relay-tint); }
       : '<div style="font-size:12.5px;color:var(--ink-3);">未暴露本地端口（该设备只作为访问端使用，可在设备目录的 p2p-config.json 中添加暴露服务）。</div>';
 
     const listenersHtml = (d.online && d.listeners && d.listeners.length)
-      ? d.listeners.map(l => entryCardHtml(d, l)).join('')
-      : '<div style="font-size:12.5px;color:var(--ink-3);">当前没有活跃的本地端口映射。</div>';
+      ? `<div class="entry-card-list">${d.listeners.map(l => {
+          const cp = smartCmd(l);
+          const target = l.target_device_name || l.target_device_id;
+          return `<div class="entry-item">
+            <div class="entry-item-row">
+              <div style="display:flex;align-items:center;gap:7px;min-width:0;">
+                <button class="entry-addr-btn" style="font-size:13.5px;" data-dr-copy="${esc(l.local_addr)}" data-dr-lbl="${esc(l.local_addr)}" title="点击复制本机地址" type="button">${esc(l.local_addr)}</button>
+                <span class="faint" style="font-size:11.5px;">${l.auto ? '自动分配' : '固定规则'}</span>
+              </div>
+              ${listenerModeTag(l)}
+            </div>
+            <div class="entry-item-row">
+              <div class="entry-dest">
+                <span>→</span>
+                <strong>${esc(target)}</strong>
+                <span class="tag mono">${esc(l.service_name)}</span>
+              </div>
+              <button class="btn btn-sm" data-dr-copy="${esc(cp.cmd)}" data-dr-lbl="${esc(cp.label)}" title="${esc(cp.cmd)}" type="button">${ICONS.copy}${cp.btnText}</button>
+            </div>
+          </div>`;
+        }).join('')}</div>`
+      : '<div style="font-size:12.5px;color:var(--ink-3);">当前没有活跃的本机访问入口。</div>';
 
     const linksHtml = (d.online && d.links && d.links.length)
       ? d.links.map(lk => {
@@ -2055,7 +2096,7 @@ tbody tr.selected { background: var(--relay-tint); }
       </div>
 
       <div>
-        <div class="sub-label">本机连接入口</div>
+        <div class="sub-label"><span>本机访问入口</span><span class="faint" style="font-weight:400;">在此设备上连接</span></div>
         ${listenersHtml}
       </div>
 
@@ -2106,8 +2147,8 @@ tbody tr.selected { background: var(--relay-tint); }
       }
     });
 
-    $('drawerBody').querySelectorAll('[data-al-copy]').forEach(btn => {
-      btn.addEventListener('click', () => copyText(btn.getAttribute('data-al-copy'), btn.getAttribute('data-al-lbl')));
+    $('drawerBody').querySelectorAll('[data-dr-copy]').forEach(btn => {
+      btn.addEventListener('click', () => copyText(btn.getAttribute('data-dr-copy'), btn.getAttribute('data-dr-lbl')));
     });
     $('drawerBody').querySelectorAll('[data-dr-speed]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -2239,17 +2280,38 @@ tbody tr.selected { background: var(--relay-tint); }
     }
 
     const ab = $('activeListenersBody');
-    const rows = [];
+    const groups = [];
     for (const d of state.devices) {
-      if (!d.online || !d.listeners) continue;
-      for (const l of d.listeners) rows.push({ dev: d, l });
+      if (d.online && d.listeners && d.listeners.length) groups.push({ dev: d, items: d.listeners });
     }
-    if (!rows.length) {
-      ab.innerHTML = '<div class="entry-empty">当前没有可用入口。设备上线并开启自动映射后，入口会出现在这里。</div>';
+    if (!groups.length) {
+      ab.innerHTML = '<div class="empty-state" style="padding:24px;"><p style="margin:0;">当前没有正在运行的本机连接入口。设备上线并开启自动映射后会自动显示在这里。</p></div>';
     } else {
-      ab.innerHTML = rows.map(({ dev, l }) => entryCardHtml(dev, l)).join('');
+      ab.innerHTML = groups.map(({ dev, items }) => `
+        <div class="route-group">
+          <div class="route-group-head">
+            <span class="route-group-who"><span class="dot dot-on"></span><span>在 <strong>${esc(dev.name)}</strong> 上连接以下地址</span></span>
+            <span class="faint num">${items.length} 个入口</span>
+          </div>
+          ${items.map(l => {
+            const cp = smartCmd(l);
+            const target = l.target_device_name || l.target_device_id;
+            return `<div class="route-row">
+              <div class="route-main">
+                <button class="entry-addr-btn" style="font-size:13.5px;" data-al-copy="${esc(l.local_addr)}" data-al-lbl="${esc(l.local_addr)}" title="点击复制本机地址" type="button">${esc(l.local_addr)}</button>
+                <div class="entry-dest"><span>→</span><strong>${esc(target)}</strong><span class="tag mono">${esc(l.service_name)}</span></div>
+              </div>
+              <div class="route-side">
+                <span class="faint" style="font-size:12px;">${l.auto ? '自动分配' : '固定规则'}</span>
+                ${listenerModeTag(l)}
+                <button class="btn btn-sm" data-al-copy="${esc(cp.cmd)}" data-al-lbl="${esc(cp.label)}" title="${esc(cp.cmd)}" type="button">${ICONS.copy}${cp.btnText}</button>
+              </div>
+            </div>`;
+          }).join('')}
+        </div>
+      `).join('');
       ab.querySelectorAll('[data-al-copy]').forEach(btn => {
-        btn.addEventListener('click', () => copyText(btn.getAttribute('data-al-copy'), btn.getAttribute('data-al-lbl')));
+        btn.addEventListener('click', (e) => { e.stopPropagation(); copyText(btn.getAttribute('data-al-copy'), btn.getAttribute('data-al-lbl')); });
       });
     }
   }
