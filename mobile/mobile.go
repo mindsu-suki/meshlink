@@ -16,10 +16,10 @@ import (
 	"github.com/mindsu-suki/meshlink/internal/peer"
 )
 
-// DefaultServerURL can optionally be injected at build time via:
+// defaultServerURL can optionally be injected at build time via:
 //
-//	-ldflags "-X github.com/mindsu-suki/meshlink/mobile.DefaultServerURL=https://..."
-var DefaultServerURL = ""
+//	-ldflags "-X github.com/mindsu-suki/meshlink/mobile.defaultServerURL=https://..."
+var defaultServerURL = ""
 
 type logRingBuffer struct {
 	mu    sync.Mutex
@@ -109,7 +109,7 @@ type stateDTO struct {
 }
 
 func GetDefaultServerURL() string {
-	return strings.TrimRight(strings.TrimSpace(DefaultServerURL), "/")
+	return strings.TrimRight(strings.TrimSpace(defaultServerURL), "/")
 }
 
 func normalizeInputServer(raw string) (string, error) {

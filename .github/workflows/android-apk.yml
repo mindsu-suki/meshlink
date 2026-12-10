@@ -75,7 +75,7 @@ jobs:
 
           LDFLAGS="-s -w"
           if [ -n "$MESHLINK_SERVER_URL" ]; then
-            LDFLAGS="$LDFLAGS -X github.com/mindsu-suki/meshlink/mobile.DefaultServerURL=$MESHLINK_SERVER_URL"
+            LDFLAGS="$LDFLAGS -X github.com/mindsu-suki/meshlink/mobile.defaultServerURL=$MESHLINK_SERVER_URL"
           fi
 
           gomobile bind -v \
