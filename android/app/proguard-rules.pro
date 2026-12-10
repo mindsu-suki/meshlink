@@ -1,0 +1,2 @@
+-keep class com.meshlink.core.** { *; }
+-keep class go.** { *; }

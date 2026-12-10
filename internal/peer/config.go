@@ -1,4 +1,4 @@
-package main
+package peer
 
 import (
 	"bufio"
@@ -20,9 +20,6 @@ import (
 	"github.com/mindsu-suki/meshlink/internal/proto"
 )
 
-// DefaultServerURL can be overridden at build time via:
-//
-//	-ldflags "-X main.DefaultServerURL=https://your-domain.example.com/_p2p"
 var DefaultServerURL = "http://127.0.0.1:8080/_p2p"
 
 type LocalMapConfig struct {
@@ -44,7 +41,23 @@ type PeerConfig struct {
 	AutoPorts   map[string]string      `json:"auto_ports,omitempty"`
 }
 
-func defaultConfigPath() string {
+type DeviceCodeResp struct {
+	DeviceCode string `json:"device_code"`
+	UserCode   string `json:"user_code"`
+	ExpiresIn  int    `json:"expires_in"`
+	ApproveURL string `json:"approve_url"`
+}
+
+type DevicePollResp struct {
+	Status      string `json:"status"`
+	DeviceID    string `json:"device_id,omitempty"`
+	DeviceName  string `json:"device_name,omitempty"`
+	DeviceToken string `json:"device_token,omitempty"`
+	AccountKey  string `json:"account_key,omitempty"`
+	Username    string `json:"username,omitempty"`
+}
+
+func DefaultConfigPath() string {
 	exe, err := os.Executable()
 	if err == nil {
 		dir := filepath.Dir(exe)
@@ -62,7 +75,7 @@ func defaultConfigPath() string {
 	return "p2p-config.json"
 }
 
-func loadConfig(path string) (*PeerConfig, bool, error) {
+func LoadConfig(path string) (*PeerConfig, bool, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -77,7 +90,7 @@ func loadConfig(path string) (*PeerConfig, bool, error) {
 	return &cfg, true, nil
 }
 
-func saveConfig(path string, cfg *PeerConfig) error {
+func SaveConfig(path string, cfg *PeerConfig) error {
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		_ = os.MkdirAll(dir, 0755)
 	}
@@ -101,7 +114,7 @@ func isValidAutoPortAddr(addr string) bool {
 	return err == nil && host == "127.0.0.1" && port != ""
 }
 
-func detectLocalServices() []proto.ExposedService {
+func DetectLocalServices() []proto.ExposedService {
 	candidates := []proto.ExposedService{
 		{Name: "ssh", Target: "127.0.0.1:22"},
 	}
@@ -119,7 +132,7 @@ func detectLocalServices() []proto.ExposedService {
 	return found
 }
 
-func parseExposeFlag(raw string) ([]proto.ExposedService, error) {
+func ParseExposeFlag(raw string) ([]proto.ExposedService, error) {
 	var out []proto.ExposedService
 	seen := make(map[string]bool)
 	for _, part := range strings.Split(raw, ",") {
@@ -162,7 +175,7 @@ func parseExposeFlag(raw string) ([]proto.ExposedService, error) {
 	return out, nil
 }
 
-func defaultDeviceName() string {
+func DefaultDeviceName() string {
 	h, err := os.Hostname()
 	if err != nil || strings.TrimSpace(h) == "" {
 		return fmt.Sprintf("%s-peer", runtime.GOOS)
@@ -170,7 +183,7 @@ func defaultDeviceName() string {
 	return strings.TrimSpace(h)
 }
 
-func normalizeServerHTTP(raw string) string {
+func NormalizeServerHTTP(raw string) string {
 	s := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if s == "" {
 		return DefaultServerURL
@@ -185,14 +198,14 @@ func normalizeServerHTTP(raw string) string {
 	return s
 }
 
-func httpToWS(httpBase string) string {
+func HTTPToWS(httpBase string) string {
 	if strings.HasPrefix(httpBase, "https://") {
 		return "wss://" + strings.TrimPrefix(httpBase, "https://")
 	}
 	return "ws://" + strings.TrimPrefix(httpBase, "http://")
 }
 
-func openBrowser(url string) {
+func OpenBrowser(url string) {
 	switch runtime.GOOS {
 	case "windows":
 		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
@@ -231,7 +244,7 @@ func postJSON(httpClient *http.Client, url string, payload any, out any) (int, s
 	return resp.StatusCode, "", nil
 }
 
-func loginDirect(serverHTTP, username, password, devName string) (deviceID, resolvedName, deviceToken, accountKey, outUser string, err error) {
+func LoginDirect(serverHTTP, username, password, devName string) (deviceID, resolvedName, deviceToken, accountKey, outUser string, err error) {
 	hc := &http.Client{Timeout: 15 * time.Second}
 	var resp struct {
 		DeviceID    string `json:"device_id"`
@@ -256,14 +269,9 @@ func loginDirect(serverHTTP, username, password, devName string) (deviceID, reso
 	return resp.DeviceID, resp.DeviceName, resp.DeviceToken, resp.AccountKey, resp.Username, nil
 }
 
-func loginViaBrowserCode(serverHTTP, devName string, autoOpenBrowser bool) (deviceID, resolvedName, deviceToken, accountKey, outUser string, err error) {
+func StartDeviceCode(serverHTTP, devName string) (*DeviceCodeResp, error) {
 	hc := &http.Client{Timeout: 15 * time.Second}
-	var codeResp struct {
-		DeviceCode string `json:"device_code"`
-		UserCode   string `json:"user_code"`
-		ExpiresIn  int    `json:"expires_in"`
-		ApproveURL string `json:"approve_url"`
-	}
+	var codeResp DeviceCodeResp
 	_, msg, err := postJSON(hc, serverHTTP+"/api/device/code", map[string]string{
 		"name": devName,
 		"os":   runtime.GOOS,
@@ -271,8 +279,36 @@ func loginViaBrowserCode(serverHTTP, devName string, autoOpenBrowser bool) (devi
 	}, &codeResp)
 	if err != nil {
 		if msg != "" {
-			return "", "", "", "", "", errors.New(msg)
+			return nil, errors.New(msg)
 		}
+		return nil, err
+	}
+	return &codeResp, nil
+}
+
+var ErrDeviceCodeExpired = errors.New("授权码已过期")
+
+func PollDeviceCode(serverHTTP, deviceCode string) (*DevicePollResp, error) {
+	hc := &http.Client{Timeout: 15 * time.Second}
+	var pollResp DevicePollResp
+	status, pMsg, pErr := postJSON(hc, serverHTTP+"/api/device/poll", map[string]string{
+		"device_code": deviceCode,
+	}, &pollResp)
+	if pErr != nil {
+		if status == http.StatusGone || status == http.StatusNotFound {
+			if pMsg != "" {
+				return nil, fmt.Errorf("%w: %s", ErrDeviceCodeExpired, pMsg)
+			}
+			return nil, ErrDeviceCodeExpired
+		}
+		return nil, pErr
+	}
+	return &pollResp, nil
+}
+
+func LoginViaBrowserCode(serverHTTP, devName string, autoOpenBrowser bool) (deviceID, resolvedName, deviceToken, accountKey, outUser string, err error) {
+	codeResp, err := StartDeviceCode(serverHTTP, devName)
+	if err != nil {
 		return "", "", "", "", "", err
 	}
 
@@ -285,26 +321,16 @@ func loginViaBrowserCode(serverHTTP, devName string, autoOpenBrowser bool) (devi
 	fmt.Println("============================================================")
 
 	if autoOpenBrowser && (runtime.GOOS == "windows" || runtime.GOOS == "darwin") {
-		openBrowser(codeResp.ApproveURL)
+		OpenBrowser(codeResp.ApproveURL)
 	}
 
 	deadline := time.Now().Add(time.Duration(codeResp.ExpiresIn) * time.Second)
 	for time.Now().Before(deadline) {
 		time.Sleep(2 * time.Second)
-		var pollResp struct {
-			Status      string `json:"status"`
-			DeviceID    string `json:"device_id"`
-			DeviceName  string `json:"device_name"`
-			DeviceToken string `json:"device_token"`
-			AccountKey  string `json:"account_key"`
-			Username    string `json:"username"`
-		}
-		status, pMsg, pErr := postJSON(hc, serverHTTP+"/api/device/poll", map[string]string{
-			"device_code": codeResp.DeviceCode,
-		}, &pollResp)
+		pollResp, pErr := PollDeviceCode(serverHTTP, codeResp.DeviceCode)
 		if pErr != nil {
-			if status == http.StatusGone || status == http.StatusNotFound {
-				return "", "", "", "", "", fmt.Errorf("授权码已过期: %s", pMsg)
+			if errors.Is(pErr, ErrDeviceCodeExpired) {
+				return "", "", "", "", "", pErr
 			}
 			log.Printf("[auth] 轮询授权状态重试中: %v", pErr)
 			continue
@@ -316,7 +342,7 @@ func loginViaBrowserCode(serverHTTP, devName string, autoOpenBrowser bool) (devi
 	return "", "", "", "", "", errors.New("等待网页授权超时，请重新运行程序")
 }
 
-func pauseBeforeExitIfWindows(interactive bool) {
+func PauseBeforeExitIfWindows(interactive bool) {
 	if runtime.GOOS == "windows" && interactive {
 		fmt.Print("\n按回车键退出...")
 		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')

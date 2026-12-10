@@ -1,0 +1,677 @@
+package peer
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mindsu-suki/meshlink/internal/proto"
+	"github.com/mindsu-suki/meshlink/internal/store"
+
+	"github.com/gorilla/websocket"
+)
+
+// startLocalSTUN runs an RFC 5389 XOR-MAPPED-ADDRESS STUN server on 127.0.0.1:0
+// so end-to-end P2P hole-punching + QUIC mTLS tests are 100% deterministic locally.
+func startLocalSTUN(t *testing.T) string {
+	t.Helper()
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n < 20 {
+				continue
+			}
+			resp := make([]byte, 32)
+			binary.BigEndian.PutUint16(resp[0:2], 0x0101)
+			binary.BigEndian.PutUint16(resp[2:4], 12)
+			copy(resp[4:8], buf[4:8])
+			copy(resp[8:20], buf[8:20])
+			binary.BigEndian.PutUint16(resp[20:22], 0x0020)
+			binary.BigEndian.PutUint16(resp[22:24], 8)
+			resp[24] = 0
+			resp[25] = 1
+			binary.BigEndian.PutUint16(resp[26:28], uint16(addr.Port)^0x2112)
+			ip4 := addr.IP.To4()
+			magic := []byte{0x21, 0x12, 0xa4, 0x42}
+			for i := 0; i < 4; i++ {
+				resp[28+i] = ip4[i] ^ magic[i]
+			}
+			_, _ = conn.WriteToUDP(resp, addr)
+		}
+	}()
+	return conn.LocalAddr().String()
+}
+
+func startTCPEcho(t *testing.T, tag string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 256)
+				n, _ := conn.Read(buf)
+				_, _ = conn.Write([]byte(tag + ":" + string(buf[:n])))
+			}(c)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// minimalRelay mirrors relay-server's v2 mesh endpoints for full peer integration testing.
+type minimalRelay struct {
+	store    *store.Store
+	upgrader websocket.Upgrader
+	mu       sync.Mutex
+	peers    map[string]*wsPeer
+	relays   map[string]chan *websocket.Conn
+}
+
+type wsPeer struct {
+	dev     *store.Device
+	ws      *websocket.Conn
+	mu      sync.Mutex
+	udp     string
+	cert    string
+	exposed []proto.ExposedService
+}
+
+func (p *wsPeer) send(m proto.MeshMsg) {
+	p.mu.Lock()
+	_ = p.ws.WriteJSON(m)
+	p.mu.Unlock()
+}
+
+func startTestMeshRelay(t *testing.T) (*store.Store, *store.User, *httptest.Server) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "s.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = st.EnsureInitialAdmin("admin", "pass123456")
+	u, _ := st.AuthenticateUser("admin", "pass123456")
+
+	r := &minimalRelay{
+		store:    st,
+		upgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
+		peers:    make(map[string]*wsPeer),
+		relays:   make(map[string]chan *websocket.Conn),
+	}
+
+	broadcast := func() {
+		r.mu.Lock()
+		devs := st.ListUserDevices(u.ID)
+		var infos []proto.PeerInfo
+		for _, d := range devs {
+			pi := proto.PeerInfo{ID: d.ID, Name: d.Name, OS: d.OS, Arch: d.Arch, AutoMap: d.AutoMap}
+			if lp, ok := r.peers[d.ID]; ok {
+				pi.Online = true
+				pi.UDPAddr = lp.udp
+				pi.CertSHA256 = lp.cert
+				pi.Exposed = lp.exposed
+			}
+			infos = append(infos, pi)
+		}
+		var targets []*wsPeer
+		for _, lp := range r.peers {
+			targets = append(targets, lp)
+		}
+		r.mu.Unlock()
+		for _, lp := range targets {
+			lp.send(proto.MeshMsg{
+				Type:         "mesh_state",
+				SelfDeviceID: lp.dev.ID,
+				SelfName:     lp.dev.Name,
+				AutoMap:      lp.dev.AutoMap,
+				AccountKey:   u.AccountKey,
+				Peers:        infos,
+			})
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/mesh/ws", func(w http.ResponseWriter, req *http.Request) {
+		tok := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		dev, _, ok := st.AuthenticateDevice(tok)
+		if !ok {
+			http.Error(w, "unauth", 401)
+			return
+		}
+		ws, err := r.upgrader.Upgrade(w, req, nil)
+		if err != nil {
+			return
+		}
+		defer ws.Close()
+		lp := &wsPeer{dev: dev, ws: ws}
+		r.mu.Lock()
+		r.peers[dev.ID] = lp
+		r.mu.Unlock()
+		broadcast()
+		defer func() {
+			r.mu.Lock()
+			if r.peers[dev.ID] == lp {
+				delete(r.peers, dev.ID)
+			}
+			r.mu.Unlock()
+			broadcast()
+		}()
+		for {
+			var msg proto.MeshMsg
+			if err := ws.ReadJSON(&msg); err != nil {
+				return
+			}
+			switch msg.Type {
+			case "hello":
+				r.mu.Lock()
+				lp.cert = msg.CertSHA256
+				lp.exposed = msg.Exposed
+				r.mu.Unlock()
+				broadcast()
+			case "stun_update":
+				r.mu.Lock()
+				lp.udp = msg.UDPAddr
+				if msg.CertSHA256 != "" {
+					lp.cert = msg.CertSHA256
+				}
+				r.mu.Unlock()
+				broadcast()
+			case "punch_req":
+				r.mu.Lock()
+				tgt := r.peers[msg.TargetDeviceID]
+				r.mu.Unlock()
+				if tgt == nil {
+					continue
+				}
+				initID := dev.ID
+				if tgt.dev.ID < initID {
+					initID = tgt.dev.ID
+				}
+				nonce := randomHex16()
+				lp.send(proto.MeshMsg{Type: "punch_go", PeerDeviceID: tgt.dev.ID, PeerUDPAddr: tgt.udp, PeerCert: tgt.cert, Nonce: nonce, InitiatorID: initID})
+				tgt.send(proto.MeshMsg{Type: "punch_go", PeerDeviceID: dev.ID, PeerUDPAddr: lp.udp, PeerCert: lp.cert, Nonce: nonce, InitiatorID: initID})
+			}
+		}
+	})
+	mux.HandleFunc("/api/mesh/relay", func(w http.ResponseWriter, req *http.Request) {
+		tok := strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
+		dev, _, ok := st.AuthenticateDevice(tok)
+		if !ok {
+			http.Error(w, "unauth", 401)
+			return
+		}
+		sid := req.URL.Query().Get("sid")
+		targetID := req.URL.Query().Get("target")
+		ws, err := r.upgrader.Upgrade(w, req, nil)
+		if err != nil {
+			return
+		}
+		if targetID != "" {
+			ch := make(chan *websocket.Conn, 1)
+			ch <- ws
+			r.mu.Lock()
+			r.relays[sid] = ch
+			tgt := r.peers[targetID]
+			r.mu.Unlock()
+			if tgt != nil {
+				tgt.send(proto.MeshMsg{Type: "relay_accept", FromDeviceID: dev.ID, SessionID: sid})
+			}
+			return
+		}
+		r.mu.Lock()
+		ch := r.relays[sid]
+		r.mu.Unlock()
+		if ch == nil {
+			_ = ws.Close()
+			return
+		}
+		peer := <-ch
+		_ = peer.WriteMessage(websocket.TextMessage, []byte(proto.TunnelReady))
+		_ = ws.WriteMessage(websocket.TextMessage, []byte(proto.TunnelReady))
+		var wg sync.WaitGroup
+		wg.Add(2)
+		pump := func(a, b *websocket.Conn) {
+			defer wg.Done()
+			defer a.Close()
+			for {
+				mt, rd, err := b.NextReader()
+				if err != nil {
+					return
+				}
+				wr, err := a.NextWriter(mt)
+				if err != nil {
+					return
+				}
+				_, _ = io.Copy(wr, rd)
+				_ = wr.Close()
+			}
+		}
+		go pump(ws, peer)
+		go pump(peer, ws)
+		wg.Wait()
+	})
+
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return st, u, ts
+}
+
+func TestEndToEndUnifiedPeerP2PAndRelayFallback(t *testing.T) {
+	stunAddr := startLocalSTUN(t)
+	svcAAddr := startTCPEcho(t, "HOME_SSH")
+	svcBAddr := startTCPEcho(t, "OFFICE_WEB")
+	st, u, ts := startTestMeshRelay(t)
+
+	devA, tokA, accKey, err := st.BindDevice(u.ID, "Home-PC", "windows", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devB, tokB, _, err := st.BindDevice(u.ID, "Office-PC", "linux", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devC, tokC, _, err := st.BindDevice(u.ID, "Strict-Linux", "linux", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Peer A (UDP enabled, exposes home-svc)
+	appA, err := newPeerApp(&PeerConfig{
+		Server:      ts.URL,
+		DeviceID:    devA.ID,
+		DeviceName:  devA.Name,
+		DeviceToken: tokA,
+		AccountKey:  accKey,
+		AutoMap:     true,
+		Expose:      []proto.ExposedService{{Name: "home-svc", Target: svcAAddr}},
+	}, peerOptions{stuns: []string{stunAddr}, punchTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appA.Close()
+	go func() { _ = appA.Run(ctx) }()
+
+	// Peer B (UDP enabled, exposes office-svc)
+	appB, err := newPeerApp(&PeerConfig{
+		Server:      ts.URL,
+		DeviceID:    devB.ID,
+		DeviceName:  devB.Name,
+		DeviceToken: tokB,
+		AccountKey:  accKey,
+		AutoMap:     true,
+		Expose:      []proto.ExposedService{{Name: "office-svc", Target: svcBAddr}},
+	}, peerOptions{stuns: []string{stunAddr}, punchTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appB.Close()
+	go func() { _ = appB.Run(ctx) }()
+
+	// Wait for P2P QUIC link between A and B AND auto-mapped listeners on both sides
+	findListener := func(app *peerApp, svc string) string {
+		app.listenMu.Lock()
+		defer app.listenMu.Unlock()
+		for addr, h := range app.listeners {
+			if h.spec.ServiceName == svc {
+				return addr
+			}
+		}
+		return ""
+	}
+
+	var addrBonA, addrAonB string
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		addrBonA = findListener(appA, "office-svc")
+		addrAonB = findListener(appB, "home-svc")
+		appA.meshMu.RLock()
+		plB := appA.peers[devB.ID]
+		appA.meshMu.RUnlock()
+		if addrBonA != "" && addrAonB != "" && plB != nil && plB.getQUIC() != nil {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if addrBonA == "" || addrAonB == "" {
+		t.Fatalf("auto-mapped listeners not ready: A->B=%q B->A=%q", addrBonA, addrAonB)
+	}
+
+	// Verify A <-> B bidirectional TCP forwarding works over P2P QUIC
+	roundTrip := func(addr, msg, want string) {
+		t.Helper()
+		c, err := net.DialTimeout("tcp", addr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial %s: %v", addr, err)
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		_, _ = c.Write([]byte(msg))
+		out, err := io.ReadAll(c)
+		if err != nil || string(out) != want {
+			t.Fatalf("tcp %s got %q want %q err=%v", addr, string(out), want, err)
+		}
+	}
+	roundTrip(addrAonB, "hello-home", "HOME_SSH:hello-home")
+	roundTrip(addrBonA, "hello-office", "OFFICE_WEB:hello-office")
+
+	// Confirm link mode between A and B is indeed P2P
+	appA.meshMu.RLock()
+	stAB := appA.peers[devB.ID].statusSnapshot()
+	appA.meshMu.RUnlock()
+	if stAB.Mode != "p2p" {
+		b, _ := json.Marshal(stAB)
+		t.Fatalf("expected P2P link between A and B, got %s", string(b))
+	}
+
+	// Peer C joins with UDP disabled -> MUST automatically fall back to 443 WSS relay
+	appC, err := newPeerApp(&PeerConfig{
+		Server:      ts.URL,
+		DeviceID:    devC.ID,
+		DeviceName:  devC.Name,
+		DeviceToken: tokC,
+		AccountKey:  accKey,
+		AutoMap:     true,
+	}, peerOptions{disableUDP: true, punchTimeout: 1500 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appC.Close()
+	go func() { _ = appC.Run(ctx) }()
+
+	var addrAonC string
+	deadline = time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		addrAonC = findListener(appC, "home-svc")
+		if addrAonC != "" {
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if addrAonC == "" {
+		t.Fatal("Peer C did not auto-map home-svc")
+	}
+
+	roundTrip(addrAonC, "via-relay", "HOME_SSH:via-relay")
+
+	appC.meshMu.RLock()
+	stCA := appC.peers[devA.ID].statusSnapshot()
+	appC.meshMu.RUnlock()
+	if stCA.Mode != "relay" {
+		t.Fatalf("expected relay mode for UDP-blocked Peer C, got %+v", stCA)
+	}
+
+	// Verify live RTT probe + end-to-end speed test over P2P (A -> B) and Relay (C -> A)
+	appA.probeActiveLinksRTT(ctx)
+	stP2P, modeP2P, err := appA.openStreamToPeer(devB.ID, proto.ServiceBuiltinSpeed)
+	if err != nil {
+		t.Fatalf("open P2P speed stream failed: %v", err)
+	}
+	if modeP2P != "P2P 直连" {
+		t.Fatalf("expected P2P speed stream, got %s", modeP2P)
+	}
+	resP2P := proto.RunSpeedTestClient(ctx, stP2P, "t_p2p", devA.ID, devB.ID, "p2p", 600*time.Millisecond, func(proto.SpeedTestUpdate) {})
+	if resP2P.Phase != "done" || resP2P.UploadMbps <= 0 || resP2P.DownloadMbps <= 0 {
+		t.Fatalf("P2P speedtest failed: %+v", resP2P)
+	}
+	t.Logf("E2E P2P speedtest: rtt=%.1fms ul=%.1fMbps dl=%.1fMbps", resP2P.RTTMs, resP2P.UploadMbps, resP2P.DownloadMbps)
+
+	stRel, modeRel, err := appC.openStreamToPeer(devA.ID, proto.ServiceBuiltinSpeed)
+	if err != nil {
+		t.Fatalf("open Relay speed stream failed: %v", err)
+	}
+	if modeRel != "443 WSS 中转" {
+		t.Fatalf("expected Relay speed stream, got %s", modeRel)
+	}
+	resRel := proto.RunSpeedTestClient(ctx, stRel, "t_rel", devC.ID, devA.ID, "relay", 600*time.Millisecond, func(proto.SpeedTestUpdate) {})
+	if resRel.Phase != "done" || resRel.UploadMbps <= 0 || resRel.DownloadMbps <= 0 {
+		t.Fatalf("Relay speedtest failed: %+v", resRel)
+	}
+	t.Logf("E2E Relay speedtest: rtt=%.1fms ul=%.1fMbps dl=%.1fMbps", resRel.RTTMs, resRel.UploadMbps, resRel.DownloadMbps)
+}
+
+func TestAutoMappedPortPersistsAcrossPeerRestart(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "p2p-config.json")
+	makeApp := func(cfg *PeerConfig) *peerApp {
+		t.Helper()
+		app, err := newPeerApp(cfg, peerOptions{disableUDP: true, configPath: configPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		app.peers["home-device"] = newPeerLink(proto.PeerInfo{
+			ID:     "home-device",
+			Name:   "Home-PC",
+			Online: true,
+			Exposed: []proto.ExposedService{
+				{Name: "ssh", Target: "127.0.0.1:22"},
+			},
+		})
+		app.reconcileListeners()
+		return app
+	}
+
+	first := makeApp(&PeerConfig{
+		Server:     "http://127.0.0.1:1/_p2p",
+		DeviceID:   "office-device",
+		DeviceName: "Office-PC",
+		AutoMap:    true,
+	})
+	first.listenMu.Lock()
+	var firstAddr string
+	for addr, h := range first.listeners {
+		if h.spec.ServiceName == "ssh" {
+			firstAddr = addr
+			break
+		}
+	}
+	first.listenMu.Unlock()
+	if firstAddr == "" {
+		first.Close()
+		t.Fatal("initial automatic SSH mapping was not created")
+	}
+	first.Close()
+
+	saved, exists, err := LoadConfig(configPath)
+	if err != nil || !exists {
+		t.Fatalf("saved config missing: exists=%v err=%v", exists, err)
+	}
+	if got := saved.AutoPorts["home-device/ssh"]; got != firstAddr {
+		t.Fatalf("saved automatic port=%q, want %q", got, firstAddr)
+	}
+
+	second := makeApp(saved)
+	defer second.Close()
+	second.listenMu.Lock()
+	var secondAddr string
+	for addr, h := range second.listeners {
+		if h.spec.ServiceName == "ssh" {
+			secondAddr = addr
+			break
+		}
+	}
+	second.listenMu.Unlock()
+	if secondAddr != firstAddr {
+		t.Fatalf("automatic SSH mapping changed after restart: first=%s second=%s", firstAddr, secondAddr)
+	}
+}
+
+func TestUDPRebindRotatesPortAndAutoTriggersOnFailures(t *testing.T) {
+	stunAddr := startLocalSTUN(t)
+	st, u, srv := startTestMeshRelay(t)
+	defer srv.Close()
+
+	echoB := startTCPEcho(t, "ECHO-REBIND")
+	devA, tokA, _, err := st.BindDevice(u.ID, "PeerA", "linux", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devB, tokB, _, err := st.BindDevice(u.ID, "PeerB", "linux", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if devA.ID > devB.ID {
+		devA, devB = devB, devA
+		tokA, tokB = tokB, tokA
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	appA, err := newPeerApp(&PeerConfig{
+		Server:      srv.URL,
+		DeviceID:    devA.ID,
+		DeviceName:  devA.Name,
+		DeviceToken: tokA,
+		AccountKey:  u.AccountKey,
+		AutoMap:     false,
+	}, peerOptions{
+		stuns:          []string{stunAddr},
+		punchTimeout:   350 * time.Millisecond,
+		rebindCooldown: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appA.Close()
+	go func() { _ = appA.Run(ctx) }()
+
+	appB, err := newPeerApp(&PeerConfig{
+		Server:      srv.URL,
+		DeviceID:    devB.ID,
+		DeviceName:  devB.Name,
+		DeviceToken: tokB,
+		AccountKey:  u.AccountKey,
+		AutoMap:     false,
+		Expose:      []proto.ExposedService{{Name: "ssh", Target: echoB}},
+	}, peerOptions{
+		stuns:          []string{stunAddr},
+		punchTimeout:   350 * time.Millisecond,
+		rebindCooldown: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appB.Close()
+	go func() { _ = appB.Run(ctx) }()
+
+	waitP2P := func(label string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			appA.meshMu.RLock()
+			pl := appA.peers[devB.ID]
+			appA.meshMu.RUnlock()
+			if pl != nil && pl.getQUIC() != nil {
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		t.Fatalf("%s: timed out waiting for P2P link", label)
+	}
+
+	// 1. Initial P2P connection established
+	waitP2P("initial")
+	origPortA := appA.getUDP().rawUDP.LocalAddr().String()
+
+	// 2. Simulate half-open drop on responder B and verify initiator A honors punch_go
+	appA.meshMu.RLock()
+	plAB := appA.peers[devB.ID]
+	appA.meshMu.RUnlock()
+	plAB.mu.Lock()
+	plAB.quicSince = time.Now().Add(-10 * time.Second)
+	oldQC := plAB.quicConn
+	plAB.mu.Unlock()
+
+	appB.meshMu.RLock()
+	plBA := appB.peers[devA.ID]
+	appB.meshMu.RUnlock()
+	plBA.clearQUIC(nil, "simulated drop")
+	appB.requestPunch(devA.ID, true)
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur := plAB.getQUIC(); cur != nil && cur != oldQC && plBA.getQUIC() != nil {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if cur := plAB.getQUIC(); cur == nil || cur == oldQC {
+		t.Fatal("initiator A failed to replace stale QUIC on responder punch_req")
+	}
+
+	// 3. Clear QUIC and trigger 2 consecutive punch failures against an unreachable address
+	//    -> must automatically rotate appA's local UDP port and re-probe STUN
+	plAB.clearQUIC(nil, "blackhole")
+	plBA.clearQUIC(nil, "blackhole")
+	deadMsg := proto.MeshMsg{
+		Type:         "punch_go",
+		PeerDeviceID: devB.ID,
+		PeerUDPAddr:  "127.0.0.1:1",
+		PeerCert:     appB.certHex,
+		Nonce:        "dead-nonce-1",
+		InitiatorID:  devA.ID,
+	}
+	appA.handlePunchGo(ctx, deadMsg)
+	deadMsg.Nonce = "dead-nonce-2"
+	appA.handlePunchGo(ctx, deadMsg)
+
+	var newPortA string
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if uStack := appA.getUDP(); uStack != nil {
+			cur := uStack.rawUDP.LocalAddr().String()
+			if cur != origPortA {
+				newPortA = cur
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if newPortA == "" || newPortA == origPortA {
+		t.Fatalf("expected automatic UDP port rotation after 2 failures, still on %s", origPortA)
+	}
+	t.Logf("auto UDP port rotation succeeded: %s -> %s", origPortA, newPortA)
+
+	// 4. After port rotation, P2P must recover automatically and carry traffic
+	waitP2P("post-rebind")
+	stream, mode, err := appA.openStreamToPeer(devB.ID, "ssh")
+	if err != nil {
+		t.Fatalf("openStreamToPeer post-rebind failed: %v", err)
+	}
+	defer stream.Close()
+	if mode != "P2P 直连" {
+		t.Fatalf("expected P2P 直连 post-rebind, got %s", mode)
+	}
+	_, _ = stream.Write([]byte("ping"))
+	got, err := io.ReadAll(stream)
+	if err != nil || string(got) != "ECHO-REBIND:ping" {
+		t.Fatalf("post-rebind echo mismatch: data=%q err=%v", string(got), err)
+	}
+}

@@ -1,0 +1,147 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: 'Target ABI (arm64 recommended, or all for arm64+armv7)'
+        required: false
+        default: 'arm64'
+        type: choice
+        options:
+          - arm64
+          - all
+  push:
+    branches:
+      - main
+    paths:
+      - 'android/**'
+      - 'mobile/**'
+      - 'internal/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/android-apk.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go 1.23
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK and NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform, build-tools, and NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+      - name: Run Go unit tests
+        run: |
+          go vet ./...
+          go test ./internal/... ./cmd/... ./mobile/...
+
+      - name: Build Go Mobile AAR (gomobile bind)
+        env:
+          MESHLINK_SERVER_URL: ${{ secrets.MESHLINK_SERVER_URL }}
+        run: |
+          go install golang.org/x/mobile/cmd/gomobile@latest
+          go install golang.org/x/mobile/cmd/gobind@latest
+          export PATH="$(go env GOPATH)/bin:$PATH"
+
+          go get golang.org/x/mobile/bind@latest
+          gomobile init
+
+          mkdir -p android/app/libs
+          TARGETS="android/arm64"
+          if [ "${{ inputs.abi }}" = "all" ]; then
+            TARGETS="android/arm64,android/arm"
+          fi
+
+          LDFLAGS="-s -w"
+          if [ -n "$MESHLINK_SERVER_URL" ]; then
+            LDFLAGS="$LDFLAGS -X github.com/mindsu-suki/meshlink/mobile.DefaultServerURL=$MESHLINK_SERVER_URL"
+          fi
+
+          gomobile bind -v \
+            -target="$TARGETS" \
+            -androidapi 24 \
+            -javapkg=com.meshlink.core \
+            -ldflags "$LDFLAGS" \
+            -o android/app/libs/meshlink.aar \
+            ./mobile
+
+          ls -lh android/app/libs/meshlink.aar
+
+      - name: Prepare APK signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          KS_FILE="$RUNNER_TEMP/meshlink-release.keystore"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
+            echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${ANDROID_KEY_ALIAS:-meshlink}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+          else
+            keytool -genkeypair -v \
+              -keystore "$KS_FILE" \
+              -alias meshlink \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass meshlink-ci-store \
+              -keypass meshlink-ci-store \
+              -dname "CN=MeshLink, OU=Mobile, O=MeshLink, L=NA, ST=NA, C=US"
+            echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=meshlink-ci-store" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=meshlink" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=meshlink-ci-store" >> "$GITHUB_ENV"
+          fi
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Assemble signed Release APK
+        working-directory: android
+        env:
+          MESHLINK_DEFAULT_SERVER_URL: ${{ secrets.MESHLINK_SERVER_URL }}
+        run: |
+          gradle assembleRelease --no-daemon --stacktrace
+          ABI_TAG="${{ inputs.abi || 'arm64' }}"
+          OUT_DIR="$GITHUB_WORKSPACE/apk-out"
+          mkdir -p "$OUT_DIR"
+          cp app/build/outputs/apk/release/app-release.apk "$OUT_DIR/meshlink-android-${ABI_TAG}.apk"
+          (cd "$OUT_DIR" && sha256sum "meshlink-android-${ABI_TAG}.apk" > SHA256SUMS.txt)
+          ls -lh "$OUT_DIR"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: meshlink-android-${{ inputs.abi || 'arm64' }}-apk
+          path: |
+            apk-out/*.apk
+            apk-out/SHA256SUMS.txt
+          retention-days: 30
