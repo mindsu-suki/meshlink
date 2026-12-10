@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,6 +39,14 @@ type peerOptions struct {
 	configPath     string
 }
 
+const (
+	punchBurstCount      = 16
+	punchBurstInterval   = 75 * time.Millisecond
+	punchEchoCount       = 4
+	punchEchoInterval    = 75 * time.Millisecond
+	punchCandidateBursts = 4
+)
+
 func defaultPeerQUICConfig() *quic.Config {
 	return &quic.Config{
 		KeepAlivePeriod:                8 * time.Second,
@@ -52,17 +61,19 @@ func defaultPeerQUICConfig() *quic.Config {
 }
 
 type udpStack struct {
-	rawUDP  *net.UDPConn
-	muxConn *proto.MuxPacketConn
-	tr      *quic.Transport
-	ql      *quic.Listener
-	cancel  context.CancelFunc
+	rawUDP   *net.UDPConn
+	muxConn  *proto.MuxPacketConn
+	tr       *quic.Transport
+	ql       *quic.Listener
+	cancel   context.CancelFunc
+	retiring atomic.Bool
 }
 
 func (u *udpStack) close() {
 	if u == nil {
 		return
 	}
+	u.retiring.Store(true)
 	if u.cancel != nil {
 		u.cancel()
 	}
@@ -83,6 +94,7 @@ type peerLink struct {
 	quicConn      quic.Connection
 	quicRTTMs     int
 	quicRemote    string
+	quicStack     *udpStack
 	quicSince     time.Time
 	quicPingFails int
 	relaySess     *yamux.Session
@@ -112,10 +124,11 @@ func (pl *peerLink) getQUIC() quic.Connection {
 		select {
 		case <-pl.quicConn.Context().Done():
 			pl.quicConn = nil
-			pl.quicRTTMs = 0
-			pl.quicRemote = ""
+			pl.quicStack = nil
 			pl.quicSince = time.Time{}
 			pl.quicPingFails = 0
+			pl.quicRTTMs = 0
+			pl.quicRemote = ""
 		default:
 			return pl.quicConn
 		}
@@ -123,12 +136,13 @@ func (pl *peerLink) getQUIC() quic.Connection {
 	return nil
 }
 
-func (pl *peerLink) setQUIC(qc quic.Connection, rttMs int, remote string) {
+func (pl *peerLink) setQUIC(qc quic.Connection, rttMs int, remote string, stack *udpStack) {
 	pl.mu.Lock()
 	old := pl.quicConn
 	pl.quicConn = qc
 	pl.quicRTTMs = rttMs
 	pl.quicRemote = remote
+	pl.quicStack = stack
 	pl.quicSince = time.Now()
 	pl.quicPingFails = 0
 	pl.failCount = 0
@@ -150,6 +164,27 @@ func (pl *peerLink) clearQUIC(match quic.Connection, reason string) bool {
 		pl.quicConn = nil
 		pl.quicRTTMs = 0
 		pl.quicRemote = ""
+		pl.quicStack = nil
+		pl.quicSince = time.Time{}
+		pl.quicPingFails = 0
+	}
+	pl.mu.Unlock()
+	if old != nil {
+		_ = old.CloseWithError(0, reason)
+		return true
+	}
+	return false
+}
+
+func (pl *peerLink) clearQUICForStack(stack *udpStack, reason string) bool {
+	pl.mu.Lock()
+	var old quic.Connection
+	if pl.quicConn != nil && pl.quicStack == stack {
+		old = pl.quicConn
+		pl.quicConn = nil
+		pl.quicRTTMs = 0
+		pl.quicRemote = ""
+		pl.quicStack = nil
 		pl.quicSince = time.Time{}
 		pl.quicPingFails = 0
 	}
@@ -306,6 +341,7 @@ func (pl *peerLink) statusSnapshot() proto.LinkStatus {
 		select {
 		case <-pl.quicConn.Context().Done():
 			pl.quicConn = nil
+			pl.quicStack = nil
 		default:
 			mode = "p2p"
 			rtt = pl.quicRTTMs
@@ -340,6 +376,8 @@ type activeListenerHandle struct {
 	spec desiredForward
 	ln   net.Listener
 }
+
+var autoPortMu sync.Mutex
 
 type peerApp struct {
 	cfg        *PeerConfig
@@ -486,17 +524,6 @@ func (a *peerApp) isClosed() bool {
 	}
 }
 
-func (a *peerApp) hasAnyActiveQUIC() bool {
-	a.meshMu.RLock()
-	defer a.meshMu.RUnlock()
-	for _, pl := range a.peers {
-		if pl.getQUIC() != nil {
-			return true
-		}
-	}
-	return false
-}
-
 func (a *peerApp) rebindUDP(ctx context.Context, respectCooldown bool) (string, string, bool, error) {
 	if a.opts.disableUDP || a.isClosed() {
 		return "", "", false, nil
@@ -504,13 +531,13 @@ func (a *peerApp) rebindUDP(ctx context.Context, respectCooldown bool) (string, 
 	a.rebindMu.Lock()
 	defer a.rebindMu.Unlock()
 
-	if a.isClosed() || a.hasAnyActiveQUIC() {
+	if a.isClosed() {
 		return "", "", false, nil
 	}
 	if respectCooldown {
 		cooldown := a.opts.rebindCooldown
 		if cooldown <= 0 {
-			cooldown = 30 * time.Second
+			cooldown = 60 * time.Second
 		}
 		if !a.lastRebind.IsZero() && time.Since(a.lastRebind) < cooldown {
 			return "", "", false, nil
@@ -533,6 +560,9 @@ func (a *peerApp) rebindUDP(ctx context.Context, respectCooldown bool) (string, 
 		baseCtx = ctx
 	}
 	oldStack := a.udp
+	if oldStack != nil {
+		oldStack.retiring.Store(true)
+	}
 	a.startUDPStackLocked(baseCtx, newStack)
 	a.udp = newStack
 	a.udpMu.Unlock()
@@ -548,6 +578,15 @@ func (a *peerApp) rebindUDP(ctx context.Context, respectCooldown bool) (string, 
 	}
 	if oldStack != nil {
 		oldStack.close()
+		a.meshMu.RLock()
+		oldPeers := make([]*peerLink, 0, len(a.peers))
+		for _, pl := range a.peers {
+			oldPeers = append(oldPeers, pl)
+		}
+		a.meshMu.RUnlock()
+		for _, pl := range oldPeers {
+			pl.clearQUICForStack(oldStack, "udp stack replaced")
+		}
 	}
 	return oldAddr, newAddr, true, nil
 }
@@ -582,6 +621,16 @@ func (a *peerApp) maybeRebindUDP(ctx context.Context, peerID string, failCount i
 		}
 		a.requestPunch(peerID, true)
 	}
+}
+
+func (a *peerApp) adoptQUIC(u *udpStack, pl *peerLink, qc quic.Connection, rttMs int, remote string) bool {
+	a.rebindMu.Lock()
+	defer a.rebindMu.Unlock()
+	if u == nil || u.retiring.Load() || a.getUDP() != u || a.isClosed() {
+		return false
+	}
+	pl.setQUIC(qc, rttMs, remote, u)
+	return true
 }
 
 func (a *peerApp) Close() {
@@ -716,8 +765,11 @@ func (a *peerApp) acceptQUIC(ctx context.Context, u *udpStack) {
 			_ = conn.CloseWithError(0, "peer not in mesh")
 			continue
 		}
+		if !a.adoptQUIC(u, pl, conn, 0, conn.RemoteAddr().String()) {
+			_ = conn.CloseWithError(0, "udp stack replaced")
+			continue
+		}
 		log.Printf("[p2p] 收到对端直连(mTLS已验): %s <- %s", pl.info.Name, conn.RemoteAddr())
-		pl.setQUIC(conn, 0, conn.RemoteAddr().String())
 		a.triggerStatusReport()
 		go a.serveQUICStreams(a.runCtxOr(ctx), peerID, conn)
 	}
@@ -1322,14 +1374,17 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 				pl.clearRelay(nil)
 				pl.resetBackoff()
 			} else if udpChanged {
-				log.Printf("[mesh] 同账号设备 %s 公网 UDP 变更 (%s -> %s)，清理旧直连状态", p.Name, prevUDP, p.UDPAddr)
-				pl.clearQUIC(nil, "peer udp changed")
+				log.Printf("[mesh] 同账号设备 %s 公网 UDP 变更 (%s -> %s)，保留可用直连并刷新重连状态", p.Name, prevUDP, p.UDPAddr)
+				active := pl.getQUIC() != nil
 				pl.mu.Lock()
 				pl.respFailCount = 0
-				if pl.failCount <= 3 {
+				if !active || pl.failCount <= 3 {
 					pl.nextAttempt = time.Time{}
 				}
 				pl.mu.Unlock()
+				if !active {
+					pl.clearQUIC(nil, "peer udp changed")
+				}
 			} else if !prevOnline && p.Online {
 				log.Printf("[mesh] 发现同账号在线设备: %s (%s/%s) udp=%s", p.Name, p.OS, p.Arch, p.UDPAddr)
 				pl.resetBackoff()
@@ -1480,15 +1535,29 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 		if pl.getQUIC() != nil && pl.quicAge() < 3*time.Second {
 			return
 		}
+		pl.mu.Lock()
+		if pl.punching {
+			pl.mu.Unlock()
+			return
+		}
+		pl.punching = true
+		pl.mu.Unlock()
+		defer func() {
+			pl.mu.Lock()
+			pl.punching = false
+			pl.mu.Unlock()
+			a.triggerStatusReport()
+		}()
+		a.triggerStatusReport()
 		punchCh, cleanup := a.registerPunchChan(u, msg.Nonce)
 		defer cleanup()
 		// Responder: send punch burst and echo back to any learned real source addr
 		if raddr != nil {
 			log.Printf("[punch] 向 %s (%s) 发送打洞包", peerName, raddr)
 			go func() {
-				for i := 0; i < 24; i++ {
+				for i := 0; i < punchBurstCount; i++ {
 					_, _ = u.muxConn.WriteUDP(pkt, raddr)
-					time.Sleep(50 * time.Millisecond)
+					time.Sleep(punchBurstInterval)
 				}
 			}()
 		}
@@ -1509,9 +1578,9 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 				log.Printf("[punch] 收到 %s 打洞包 <- %s (上报=%s)", peerName, k, msg.PeerUDPAddr)
 				if raddr == nil || k != raddr.String() {
 					go func(dst *net.UDPAddr) {
-						for i := 0; i < 8; i++ {
+						for i := 0; i < punchEchoCount; i++ {
 							_, _ = u.muxConn.WriteUDP(pkt, dst)
-							time.Sleep(35 * time.Millisecond)
+							time.Sleep(punchEchoInterval)
 						}
 					}(ev.Addr)
 				}
@@ -1561,7 +1630,7 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 		pl.mu.Unlock()
 		a.triggerStatusReport()
 		if rebindFailCount > 0 {
-			go a.maybeRebindUDP(ctx, msg.PeerDeviceID, rebindFailCount, rebindFailCount == 2)
+			go a.maybeRebindUDP(ctx, msg.PeerDeviceID, rebindFailCount, true)
 		}
 	}()
 
@@ -1589,7 +1658,10 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 		rttMs = 1
 	}
 	log.Printf("[p2p] 与 %s P2P 直连建立成功(mTLS已验) -> %s (握手 %dms)", peerName, connectedAddr, rttMs)
-	pl.setQUIC(qc, rttMs, connectedAddr.String())
+	if !a.adoptQUIC(u, pl, qc, rttMs, connectedAddr.String()) {
+		_ = qc.CloseWithError(0, "udp stack replaced")
+		return
+	}
 	go a.serveQUICStreams(a.runCtxOr(ctx), msg.PeerDeviceID, qc)
 }
 
@@ -1599,13 +1671,16 @@ func (a *peerApp) dialWithPunch(parentCtx context.Context, u *udpStack, peerName
 
 	pkt := proto.MakePunchPacket(a.getAccountKey(), nonce)
 	go func() {
-		for i := 0; i < 24; i++ {
+		for i := 0; i < punchBurstCount; i++ {
 			select {
 			case <-ctx.Done():
 				return
 			default:
+				if u.retiring.Load() {
+					return
+				}
 				_, _ = u.muxConn.WriteUDP(pkt, raddr)
-				time.Sleep(50 * time.Millisecond)
+				time.Sleep(punchBurstInterval)
 			}
 		}
 	}()
@@ -1633,6 +1708,10 @@ func (a *peerApp) dialWithPunch(parentCtx context.Context, u *udpStack, peerName
 		dialWg.Add(1)
 		go func(target *net.UDPAddr) {
 			defer dialWg.Done()
+			if u.retiring.Load() {
+				resCh <- dialResult{addr: target, err: net.ErrClosed}
+				return
+			}
 			tlsCfg := proto.ClientTLSConfig(a.cert, peerCert)
 			conn, err := u.tr.Dial(ctx, target, tlsCfg, defaultPeerQUICConfig())
 			resCh <- dialResult{conn: conn, addr: target, err: err}
@@ -1659,13 +1738,16 @@ func (a *peerApp) dialWithPunch(parentCtx context.Context, u *udpStack, peerName
 				log.Printf("[p2p] 收到 %s 打洞包 <- %s (上报=%s)", peerName, k, raddr)
 				if k != raddr.String() {
 					go func(dst *net.UDPAddr) {
-						for i := 0; i < 6; i++ {
+						for i := 0; i < punchCandidateBursts; i++ {
 							select {
 							case <-ctx.Done():
 								return
 							default:
+								if u.retiring.Load() {
+									return
+								}
 								_, _ = u.muxConn.WriteUDP(pkt, dst)
-								time.Sleep(35 * time.Millisecond)
+								time.Sleep(punchEchoInterval)
 							}
 						}
 					}(ev.Addr)
@@ -1821,16 +1903,18 @@ func (a *peerApp) openStreamToPeer(peerID, serviceName string) (io.ReadWriteClos
 	}
 
 	if qc := pl.getQUIC(); qc != nil {
-		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		st, err := qc.OpenStreamSync(sctx)
-		cancel()
-		if err == nil {
-			_ = st.SetDeadline(time.Now().Add(3 * time.Second))
-			if err := proto.WriteStreamHeader(st, a.getAccountKey(), serviceName); err == nil {
-				_ = st.SetDeadline(time.Time{})
-				return st, "P2P 直连", nil
+		if _, err := a.probeQUICOnce(context.Background(), qc, 2*time.Second); err == nil {
+			sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			st, err := qc.OpenStreamSync(sctx)
+			cancel()
+			if err == nil {
+				_ = st.SetDeadline(time.Now().Add(3 * time.Second))
+				if err := proto.WriteStreamHeader(st, a.getAccountKey(), serviceName); err == nil {
+					_ = st.SetDeadline(time.Time{})
+					return st, "P2P 直连", nil
+				}
+				_ = st.Close()
 			}
-			_ = st.Close()
 		}
 		pl.clearQUIC(qc, "open stream failed")
 	}
@@ -1850,16 +1934,18 @@ func (a *peerApp) openStreamToPeer(peerID, serviceName string) (io.ReadWriteClos
 		case <-time.After(a.opts.punchTimeout + 400*time.Millisecond):
 		}
 		if qc := pl.getQUIC(); qc != nil {
-			sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			st, err := qc.OpenStreamSync(sctx)
-			cancel()
-			if err == nil {
-				_ = st.SetDeadline(time.Now().Add(3 * time.Second))
-				if err := proto.WriteStreamHeader(st, a.getAccountKey(), serviceName); err == nil {
-					_ = st.SetDeadline(time.Time{})
-					return st, "P2P 直连", nil
+			if _, err := a.probeQUICOnce(context.Background(), qc, 2*time.Second); err == nil {
+				sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				st, err := qc.OpenStreamSync(sctx)
+				cancel()
+				if err == nil {
+					_ = st.SetDeadline(time.Now().Add(3 * time.Second))
+					if err := proto.WriteStreamHeader(st, a.getAccountKey(), serviceName); err == nil {
+						_ = st.SetDeadline(time.Time{})
+						return st, "P2P 直连", nil
+					}
+					_ = st.Close()
 				}
-				_ = st.Close()
 			}
 			pl.clearQUIC(qc, "open stream failed")
 		}
@@ -1895,6 +1981,9 @@ func (a *peerApp) openStreamToPeer(peerID, serviceName string) (io.ReadWriteClos
 }
 
 func (a *peerApp) reconcileListeners() {
+	autoPortMu.Lock()
+	defer autoPortMu.Unlock()
+
 	a.meshMu.RLock()
 	autoMap := a.autoMap
 	rules := append([]proto.ForwardRuleDTO(nil), a.rules...)

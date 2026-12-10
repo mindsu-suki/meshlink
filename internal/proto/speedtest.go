@@ -20,7 +20,9 @@ const (
 	speedFrameDown byte = 'D'
 	speedFrameQuit byte = 'Q'
 
-	maxSpeedFrameLen = 256 * 1024
+	maxSpeedFrameLen     = 256 * 1024
+	speedChunkSize       = 16 * 1024
+	speedRateBytesPerSec = 100 * 1000 * 1000 / 8
 )
 
 type SpeedTestUpdate struct {
@@ -40,6 +42,35 @@ type SpeedTestUpdate struct {
 	BytesRecv    int64   `json:"bytes_recv,omitempty"`
 	Error        string  `json:"error,omitempty"`
 	TS           int64   `json:"ts"`
+}
+
+type speedPacer struct {
+	next time.Time
+}
+
+func (p *speedPacer) wait(ctx context.Context, bytes int) error {
+	if bytes <= 0 {
+		return nil
+	}
+	now := time.Now()
+	if p.next.Before(now) {
+		p.next = now
+	}
+	if delay := time.Until(p.next); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	start := p.next
+	if start.Before(now) {
+		start = now
+	}
+	p.next = start.Add(time.Duration(float64(bytes) / float64(speedRateBytesPerSec) * float64(time.Second)))
+	return nil
 }
 
 func writeSpeedFrame(w io.Writer, typ byte, payload []byte) error {
@@ -114,7 +145,8 @@ func MeasureStreamPing(rwc io.ReadWriteCloser) (time.Duration, error) {
 func ServeSpeedStream(rwc io.ReadWriteCloser) {
 	defer rwc.Close()
 	scratch := make([]byte, 64*1024)
-	sendChunk := make([]byte, 32*1024)
+	sendChunk := make([]byte, speedChunkSize)
+	var downPacer speedPacer
 	for i := range sendChunk {
 		sendChunk[i] = byte(i * 31)
 	}
@@ -163,6 +195,9 @@ func ServeSpeedStream(rwc io.ReadWriteCloser) {
 			}
 			deadline := time.Now().Add(time.Duration(durMs) * time.Millisecond)
 			for time.Now().Before(deadline) {
+				if err := downPacer.wait(context.Background(), len(sendChunk)+5); err != nil {
+					return
+				}
 				if err := writeSpeedFrame(rwc, speedFrameData, sendChunk); err != nil {
 					return
 				}
@@ -217,7 +252,8 @@ func RunSpeedTestClient(
 	}
 
 	scratch := make([]byte, 64*1024)
-	sendChunk := make([]byte, 32*1024)
+	sendChunk := make([]byte, speedChunkSize)
+	var uploadPacer speedPacer
 	for i := range sendChunk {
 		sendChunk[i] = byte(i * 17)
 	}
@@ -273,6 +309,9 @@ func RunSpeedTestClient(
 	for time.Now().Before(ulDeadline) {
 		if ctx.Err() != nil {
 			return fail(ctx.Err())
+		}
+		if err := uploadPacer.wait(ctx, len(sendChunk)+5); err != nil {
+			return fail(err)
 		}
 		if err := writeSpeedFrame(rwc, speedFrameData, sendChunk); err != nil {
 			return fail(err)
