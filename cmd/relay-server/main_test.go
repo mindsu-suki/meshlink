@@ -334,3 +334,97 @@ func TestMeshPairRelayBidirectional(t *testing.T) {
 	checkDir(sessA, "ssh", "fromB:ssh")
 	checkDir(sessB, "rdp", "fromA:rdp")
 }
+
+func TestLinkConnectedSinceTracking(t *testing.T) {
+	srv, _, base := newTestServer(t)
+	u, err := srv.store.AuthenticateUser("admin", "adminpass123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devA, tokA, _, err := srv.store.BindDevice(u.ID, "Home", "linux", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devB, _, _, err := srv.store.BindDevice(u.ID, "Office", "windows", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(base, "http") + "/api/mesh/ws"
+	wsA, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": {"Bearer " + tokA}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsA.Close()
+
+	waitLink := func(wantMode string, wantSince int64) proto.LinkStatus {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, p := range srv.buildPeersInfo(u.ID) {
+				if p.ID != devA.ID {
+					continue
+				}
+				if p.ConnectedAt <= 0 {
+					continue
+				}
+				for _, lk := range p.Links {
+					if lk.PeerID == devB.ID && lk.Mode == wantMode && (wantSince < 0 || lk.ConnectedSince == wantSince) {
+						return lk
+					}
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for mode=%s since=%d", wantMode, wantSince)
+		return proto.LinkStatus{}
+	}
+
+	// 1. Client omits ConnectedSince -> server assigns fallback timestamp and preserves it on identical mode.
+	if err := wsA.WriteJSON(proto.MeshMsg{
+		Type: "status_report",
+		Links: []proto.LinkStatus{{
+			PeerID:    devB.ID,
+			Mode:      "p2p",
+			RTTMs:     18,
+			RemoteUDP: "1.2.3.4:5678",
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first := waitLink("p2p", -1)
+	if first.ConnectedSince <= 0 {
+		t.Fatalf("expected fallback ConnectedSince > 0, got %d", first.ConnectedSince)
+	}
+
+	// 2. Client explicitly reports ConnectedSince -> server trusts it.
+	explicitSince := time.Now().Add(-15 * time.Minute).Unix()
+	if err := wsA.WriteJSON(proto.MeshMsg{
+		Type: "status_report",
+		Links: []proto.LinkStatus{{
+			PeerID:         devB.ID,
+			Mode:           "p2p",
+			RTTMs:          16,
+			RemoteUDP:      "1.2.3.4:5678",
+			ConnectedSince: explicitSince,
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	second := waitLink("p2p", explicitSince)
+	if second.ConnectedSince != explicitSince {
+		t.Fatalf("expected explicit ConnectedSince=%d, got %d", explicitSince, second.ConnectedSince)
+	}
+
+	// 3. Link drops to idle -> ConnectedSince clears to 0.
+	if err := wsA.WriteJSON(proto.MeshMsg{
+		Type:  "status_report",
+		Links: []proto.LinkStatus{{PeerID: devB.ID, Mode: "idle"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	third := waitLink("idle", 0)
+	if third.ConnectedSince != 0 {
+		t.Fatalf("expected ConnectedSince=0 on idle, got %d", third.ConnectedSince)
+	}
+}

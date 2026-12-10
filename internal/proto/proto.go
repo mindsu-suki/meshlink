@@ -69,11 +69,12 @@ type ExposedService struct {
 }
 
 type LinkStatus struct {
-	PeerID    string `json:"peer_id"`
-	Mode      string `json:"mode"`
-	RTTMs     int    `json:"rtt_ms"`
-	RemoteUDP string `json:"remote_udp,omitempty"`
-	UpdatedAt int64  `json:"updated_at"`
+	PeerID         string `json:"peer_id"`
+	Mode           string `json:"mode"`
+	RTTMs          int    `json:"rtt_ms"`
+	RemoteUDP      string `json:"remote_udp,omitempty"`
+	ConnectedSince int64  `json:"connected_since,omitempty"`
+	UpdatedAt      int64  `json:"updated_at"`
 }
 
 type ActiveListener struct {
@@ -96,20 +97,21 @@ type ForwardRuleDTO struct {
 }
 
 type PeerInfo struct {
-	ID         string           `json:"id"`
-	Name       string           `json:"name"`
-	OS         string           `json:"os"`
-	Arch       string           `json:"arch"`
-	Online     bool             `json:"online"`
-	UDPAddr    string           `json:"udp_addr,omitempty"`
-	NATType    string           `json:"nat_type,omitempty"`
-	CertSHA256 string           `json:"cert_sha256,omitempty"`
-	AutoMap    bool             `json:"auto_map"`
-	Exposed    []ExposedService `json:"exposed,omitempty"`
-	Links      []LinkStatus     `json:"links,omitempty"`
-	Listeners  []ActiveListener `json:"listeners,omitempty"`
-	LastSeen   int64            `json:"last_seen"`
-	LastIP     string           `json:"last_ip,omitempty"`
+	ID          string           `json:"id"`
+	Name        string           `json:"name"`
+	OS          string           `json:"os"`
+	Arch        string           `json:"arch"`
+	Online      bool             `json:"online"`
+	ConnectedAt int64            `json:"connected_at,omitempty"`
+	UDPAddr     string           `json:"udp_addr,omitempty"`
+	NATType     string           `json:"nat_type,omitempty"`
+	CertSHA256  string           `json:"cert_sha256,omitempty"`
+	AutoMap     bool             `json:"auto_map"`
+	Exposed     []ExposedService `json:"exposed,omitempty"`
+	Links       []LinkStatus     `json:"links,omitempty"`
+	Listeners   []ActiveListener `json:"listeners,omitempty"`
+	LastSeen    int64            `json:"last_seen"`
+	LastIP      string           `json:"last_ip,omitempty"`
 }
 
 type MeshMsg struct {

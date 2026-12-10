@@ -100,6 +100,7 @@ type peerLink struct {
 	relaySess     *yamux.Session
 	relayWS       *websocket.Conn
 	relayRTTMs    int
+	relaySince    time.Time
 	failCount     int
 	respFailCount int
 	nextAttempt   time.Time
@@ -236,6 +237,7 @@ func (pl *peerLink) getRelay() *yamux.Session {
 	if pl.relaySess != nil && pl.relaySess.IsClosed() {
 		pl.relaySess = nil
 		pl.relayWS = nil
+		pl.relaySince = time.Time{}
 	}
 	return pl.relaySess
 }
@@ -246,6 +248,7 @@ func (pl *peerLink) setRelay(sess *yamux.Session, ws *websocket.Conn) {
 	oldWS := pl.relayWS
 	pl.relaySess = sess
 	pl.relayWS = ws
+	pl.relaySince = time.Now()
 	pl.mu.Unlock()
 	if oldSess != nil && oldSess != sess {
 		_ = oldSess.Close()
@@ -265,6 +268,7 @@ func (pl *peerLink) clearRelay(match *yamux.Session) {
 		pl.relaySess = nil
 		pl.relayWS = nil
 		pl.relayRTTMs = 0
+		pl.relaySince = time.Time{}
 	}
 	pl.mu.Unlock()
 	if oldSess != nil {
@@ -337,29 +341,38 @@ func (pl *peerLink) statusSnapshot() proto.LinkStatus {
 	mode := "idle"
 	rtt := 0
 	rem := ""
+	var since int64
 	if pl.quicConn != nil {
 		select {
 		case <-pl.quicConn.Context().Done():
 			pl.quicConn = nil
 			pl.quicStack = nil
+			pl.quicSince = time.Time{}
 		default:
 			mode = "p2p"
 			rtt = pl.quicRTTMs
 			rem = pl.quicRemote
+			if !pl.quicSince.IsZero() {
+				since = pl.quicSince.Unix()
+			}
 		}
 	}
 	if mode == "idle" && pl.relaySess != nil && !pl.relaySess.IsClosed() {
 		mode = "relay"
 		rtt = pl.relayRTTMs
+		if !pl.relaySince.IsZero() {
+			since = pl.relaySince.Unix()
+		}
 	} else if mode == "idle" && pl.punching {
 		mode = "connecting"
 	}
 	return proto.LinkStatus{
-		PeerID:    pl.info.ID,
-		Mode:      mode,
-		RTTMs:     rtt,
-		RemoteUDP: rem,
-		UpdatedAt: time.Now().Unix(),
+		PeerID:         pl.info.ID,
+		Mode:           mode,
+		RTTMs:          rtt,
+		RemoteUDP:      rem,
+		ConnectedSince: since,
+		UpdatedAt:      time.Now().Unix(),
 	}
 }
 

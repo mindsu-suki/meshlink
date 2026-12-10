@@ -30,6 +30,12 @@ var indexHTML []byte
 
 const sessionCookieName = "meshlink_sid"
 
+type linkSinceEntry struct {
+	mode      string
+	remoteUDP string
+	since     int64
+}
+
 type livePeer struct {
 	deviceID     string
 	userID       string
@@ -43,6 +49,7 @@ type livePeer struct {
 	stunReported bool
 	exposed      []proto.ExposedService
 	links        []proto.LinkStatus
+	linkSince    map[string]linkSinceEntry
 	listeners    []proto.ActiveListener
 	connectedAt  time.Time
 }
@@ -250,6 +257,9 @@ func (s *appServer) buildPeersInfo(userID string) []proto.PeerInfo {
 		}
 		if lp, ok := liveMap[d.ID]; ok {
 			pi.Online = true
+			if !lp.connectedAt.IsZero() {
+				pi.ConnectedAt = lp.connectedAt.Unix()
+			}
 			if lp.osName != "" {
 				pi.OS = lp.osName
 			}
@@ -1249,6 +1259,7 @@ func (s *appServer) handleMeshWS(w http.ResponseWriter, r *http.Request) {
 		ws:          ws,
 		osName:      dev.OS,
 		arch:        dev.Arch,
+		linkSince:   make(map[string]linkSinceEntry),
 		connectedAt: time.Now(),
 	}
 
@@ -1330,7 +1341,46 @@ func (s *appServer) handleMeshWS(w http.ResponseWriter, r *http.Request) {
 
 		case "status_report":
 			s.meshMu.Lock()
-			lp.links = msg.Links
+			nowUnix := time.Now().Unix()
+			if lp.linkSince == nil {
+				lp.linkSince = make(map[string]linkSinceEntry)
+			}
+			seenPeers := make(map[string]struct{}, len(msg.Links))
+			normalizedLinks := make([]proto.LinkStatus, len(msg.Links))
+			for i, lk := range msg.Links {
+				seenPeers[lk.PeerID] = struct{}{}
+				if lk.Mode == "p2p" || lk.Mode == "relay" {
+					if lk.ConnectedSince > 0 {
+						lp.linkSince[lk.PeerID] = linkSinceEntry{
+							mode:      lk.Mode,
+							remoteUDP: lk.RemoteUDP,
+							since:     lk.ConnectedSince,
+						}
+					} else {
+						prev, ok := lp.linkSince[lk.PeerID]
+						if ok && prev.mode == lk.Mode && (lk.Mode != "p2p" || prev.remoteUDP == lk.RemoteUDP) {
+							lk.ConnectedSince = prev.since
+						} else {
+							lk.ConnectedSince = nowUnix
+							lp.linkSince[lk.PeerID] = linkSinceEntry{
+								mode:      lk.Mode,
+								remoteUDP: lk.RemoteUDP,
+								since:     nowUnix,
+							}
+						}
+					}
+				} else {
+					delete(lp.linkSince, lk.PeerID)
+					lk.ConnectedSince = 0
+				}
+				normalizedLinks[i] = lk
+			}
+			for pid := range lp.linkSince {
+				if _, ok := seenPeers[pid]; !ok {
+					delete(lp.linkSince, pid)
+				}
+			}
+			lp.links = normalizedLinks
 			lp.listeners = msg.Listeners
 			if msg.Exposed != nil {
 				lp.exposed = msg.Exposed

@@ -1490,6 +1490,7 @@ tbody tr.selected { background: var(--relay-tint); }
     dlIdx: 0,
     sse: null,
     pollTimer: null,
+    durationTimer: null,
     pendingApproveCode: new URLSearchParams(window.location.search).get('approve') || '',
     speed: {
       running: false,
@@ -1585,6 +1586,30 @@ tbody tr.selected { background: var(--relay-tint); }
     if (d < 3600) return Math.floor(d / 60) + ' 分钟前';
     if (d < 86400) return Math.floor(d / 3600) + ' 小时前';
     return Math.floor(d / 86400) + ' 天前';
+  }
+
+  function fmtDuration(sinceSec) {
+    if (!sinceSec) return '';
+    const total = Math.max(0, Math.floor(Date.now() / 1000) - Number(sinceSec));
+    if (total < 60) return total + '秒';
+    const mins = Math.floor(total / 60);
+    const secs = total % 60;
+    if (total < 3600) return mins + '分' + (secs < 10 ? '0' : '') + secs + '秒';
+    const hours = Math.floor(total / 3600);
+    const remMins = Math.floor((total % 3600) / 60);
+    if (total < 86400) return hours + '小时' + remMins + '分';
+    const days = Math.floor(total / 86400);
+    const remHours = Math.floor((total % 86400) / 3600);
+    return days + '天' + remHours + '小时';
+  }
+
+  function tickDurations() {
+    document.querySelectorAll('[data-since]').forEach(el => {
+      const since = Number(el.getAttribute('data-since'));
+      if (!since) return;
+      const prefix = el.getAttribute('data-since-prefix') || '';
+      el.textContent = prefix + fmtDuration(since);
+    });
   }
 
   function smartCmd(l) {
@@ -1733,10 +1758,12 @@ tbody tr.selected { background: var(--relay-tint); }
       es.onerror = () => { $('liveDot').className = 'dot dot-warn'; $('liveDot').title = '推送重连中'; };
     } catch {}
     state.pollTimer = setInterval(loadOverview, 8000);
+    state.durationTimer = setInterval(tickDurations, 1000);
   }
   function stopLive() {
     if (state.sse) { state.sse.close(); state.sse = null; }
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    if (state.durationTimer) { clearInterval(state.durationTimer); state.durationTimer = null; }
   }
 
   async function loadOverview() {
@@ -1764,8 +1791,16 @@ tbody tr.selected { background: var(--relay-tint); }
         const b = d.id < lk.peer_id ? lk.peer_id : d.id;
         const k = a + '|' + b;
         const prev = pairs.get(k);
-        if (!prev || rank(lk.mode) > rank(prev.mode) || (lk.mode === prev.mode && lk.rtt_ms > 0 && (!prev.rtt_ms || lk.rtt_ms < prev.rtt_ms))) {
-          pairs.set(k, { a, b, mode: lk.mode, rtt_ms: lk.rtt_ms });
+        const since = lk.connected_since || 0;
+        if (!prev || rank(lk.mode) > rank(prev.mode)) {
+          pairs.set(k, { a, b, mode: lk.mode, rtt_ms: lk.rtt_ms, connected_since: since });
+        } else if (lk.mode === prev.mode) {
+          const bestRtt = (lk.rtt_ms > 0 && (!prev.rtt_ms || lk.rtt_ms < prev.rtt_ms)) ? lk.rtt_ms : prev.rtt_ms;
+          let mergedSince = prev.connected_since || 0;
+          if (since > 0) {
+            mergedSince = mergedSince > 0 ? Math.max(mergedSince, since) : since;
+          }
+          pairs.set(k, { a, b, mode: lk.mode, rtt_ms: bestRtt, connected_since: mergedSince });
         }
       }
     }
@@ -1847,21 +1882,37 @@ tbody tr.selected { background: var(--relay-tint); }
         const lx = 0.25 * p1.x + 0.5 * qx + 0.25 * p2.x;
         const ly = 0.25 * p1.y + 0.5 * qy + 0.25 * p2.y;
         const lbl = lk.rtt_ms > 0 ? ('P2P ' + lk.rtt_ms + ' ms') : 'P2P 直连';
-        out += `<g transform="translate(${lx},${ly})">
-          <rect x="-38" y="-11" width="76" height="22" rx="6" fill="var(--p2p-tint)" stroke="var(--p2p-line)" stroke-width="1"/>
-          <text x="0" y="4" text-anchor="middle" fill="var(--p2p)" font-size="11" font-weight="600" style="font-variant-numeric:tabular-nums;">${lbl}</text>
-        </g>`;
+        if (lk.connected_since > 0) {
+          out += `<g transform="translate(${lx},${ly})">
+            <rect x="-52" y="-17" width="104" height="34" rx="7" fill="var(--p2p-tint)" stroke="var(--p2p-line)" stroke-width="1"/>
+            <text x="0" y="-2" text-anchor="middle" fill="var(--p2p)" font-size="11" font-weight="600" style="font-variant-numeric:tabular-nums;">${lbl}</text>
+            <text x="0" y="12" text-anchor="middle" fill="var(--p2p)" font-size="9.5" opacity="0.88" style="font-variant-numeric:tabular-nums;" data-since="${lk.connected_since}" data-since-prefix="已稳连 ">已稳连 ${esc(fmtDuration(lk.connected_since))}</text>
+          </g>`;
+        } else {
+          out += `<g transform="translate(${lx},${ly})">
+            <rect x="-38" y="-11" width="76" height="22" rx="6" fill="var(--p2p-tint)" stroke="var(--p2p-line)" stroke-width="1"/>
+            <text x="0" y="4" text-anchor="middle" fill="var(--p2p)" font-size="11" font-weight="600" style="font-variant-numeric:tabular-nums;">${lbl}</text>
+          </g>`;
+        }
       } else if (lk.mode === 'relay') {
         const dPath = `M ${p1.x} ${p1.y} Q ${cx} ${cy} ${p2.x} ${p2.y}`;
         out += `<path d="${dPath}" fill="none" stroke="var(--relay)" stroke-width="1.8" stroke-dasharray="5 5"/>`;
         out += `<circle r="2.8" fill="var(--relay)"><animateMotion dur="3s" repeatCount="indefinite" path="${dPath}"/></circle>`;
         const lx = 0.25 * p1.x + 0.5 * cx + 0.25 * p2.x;
-        const ly = 0.25 * p1.y + 0.5 * cy + 0.25 * p2.y;
+        const ly = lk.connected_since > 0 ? (0.32 * p1.y + 0.36 * cy + 0.32 * p2.y) : (0.25 * p1.y + 0.5 * cy + 0.25 * p2.y);
         const rlbl = lk.rtt_ms > 0 ? ('中转 ' + lk.rtt_ms + ' ms') : '443 中转';
-        out += `<g transform="translate(${lx},${ly})">
-          <rect x="-38" y="-10" width="76" height="20" rx="6" fill="var(--relay-tint)" stroke="var(--relay-line)" stroke-width="1"/>
-          <text x="0" y="3.5" text-anchor="middle" fill="var(--relay)" font-size="10.5" font-weight="600" style="font-variant-numeric:tabular-nums;">${rlbl}</text>
-        </g>`;
+        if (lk.connected_since > 0) {
+          out += `<g transform="translate(${lx},${ly})">
+            <rect x="-52" y="-17" width="104" height="34" rx="7" fill="var(--relay-tint)" stroke="var(--relay-line)" stroke-width="1"/>
+            <text x="0" y="-2" text-anchor="middle" fill="var(--relay)" font-size="10.5" font-weight="600" style="font-variant-numeric:tabular-nums;">${rlbl}</text>
+            <text x="0" y="12" text-anchor="middle" fill="var(--relay)" font-size="9.5" opacity="0.88" style="font-variant-numeric:tabular-nums;" data-since="${lk.connected_since}" data-since-prefix="已稳连 ">已稳连 ${esc(fmtDuration(lk.connected_since))}</text>
+          </g>`;
+        } else {
+          out += `<g transform="translate(${lx},${ly})">
+            <rect x="-38" y="-10" width="76" height="20" rx="6" fill="var(--relay-tint)" stroke="var(--relay-line)" stroke-width="1"/>
+            <text x="0" y="3.5" text-anchor="middle" fill="var(--relay)" font-size="10.5" font-weight="600" style="font-variant-numeric:tabular-nums;">${rlbl}</text>
+          </g>`;
+        }
       }
     });
 
@@ -2018,7 +2069,12 @@ tbody tr.selected { background: var(--relay-tint); }
 
     $('drDot').className = 'dot ' + (d.online ? 'dot-on' : 'dot-off');
     $('drTitle').textContent = d.name;
-    $('drSub').textContent = (d.os || 'unknown') + '/' + (d.arch || 'amd64') + ' · ' + (d.online ? '在线' : ('上次在线 ' + relTime(d.last_seen)));
+    const osPart = esc((d.os || 'unknown') + '/' + (d.arch || 'amd64'));
+    if (d.online && d.connected_at > 0) {
+      $('drSub').innerHTML = osPart + ' · 已在线 <span class="num" data-since="' + d.connected_at + '">' + esc(fmtDuration(d.connected_at)) + '</span>';
+    } else {
+      $('drSub').textContent = (d.os || 'unknown') + '/' + (d.arch || 'amd64') + ' · ' + (d.online ? '在线' : ('上次在线 ' + relTime(d.last_seen)));
+    }
 
     const exposedHtml = (d.exposed && d.exposed.length)
       ? d.exposed.map(s => `<div class="tunnel-item">
@@ -2058,8 +2114,11 @@ tbody tr.selected { background: var(--relay-tint); }
           const badge = lk.mode === 'p2p'
             ? `<span class="tag tag-p2p num">P2P ${lk.rtt_ms > 0 ? lk.rtt_ms + ' ms' : ''}</span>`
             : (lk.mode === 'relay' ? `<span class="tag tag-relay num">443 中转 ${lk.rtt_ms > 0 ? lk.rtt_ms + ' ms' : ''}</span>` : '<span class="tag">待建连</span>');
+          const stableHtml = lk.connected_since > 0
+            ? `<div class="tunnel-meta" style="margin-top:2px;">已稳定连接 <span class="num" style="color:var(--ink);font-weight:500;" data-since="${lk.connected_since}">${esc(fmtDuration(lk.connected_since))}</span></div>`
+            : '';
           return `<div class="tunnel-item">
-            <div><div class="tunnel-addr">${esc(pname)}</div><div class="tunnel-meta mono">${esc(lk.remote_udp || '经服务器转发')}</div></div>
+            <div style="min-width:0;"><div class="tunnel-addr">${esc(pname)}</div><div class="tunnel-meta mono">${esc(lk.remote_udp || '经服务器转发')}</div>${stableHtml}</div>
             <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
               ${badge}
               <button class="btn btn-sm" data-dr-speed="${esc(lk.peer_id)}" type="button">测速</button>
