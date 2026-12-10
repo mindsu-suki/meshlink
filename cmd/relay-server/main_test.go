@@ -136,6 +136,7 @@ func TestWebUIAuthDeviceLimitAndDownloads(t *testing.T) {
 	}
 
 	// 5. Device direct login enforces 5-device cap
+	var firstDeviceToken string
 	for i := 0; i < 5; i++ {
 		payload, _ := json.Marshal(map[string]string{
 			"username": "admin",
@@ -148,10 +149,39 @@ func TestWebUIAuthDeviceLimitAndDownloads(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var loginResp struct {
+			DeviceToken string `json:"device_token"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&loginResp)
 		resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("device %d bind failed status=%d", i+1, resp.StatusCode)
 		}
+		if i == 0 {
+			firstDeviceToken = loginResp.DeviceToken
+		}
+	}
+
+	// 6. Device-authenticated self-update endpoints
+	resp, _ = http.Get(base + "/api/mesh/update/check?os=linux&arch=amd64")
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth update check got %d want 401", resp.StatusCode)
+	}
+	uReq, _ := http.NewRequest("GET", base+"/api/mesh/update/check?os=linux&arch=amd64", nil)
+	uReq.Header.Set("Authorization", "Bearer "+firstDeviceToken)
+	resp, err = http.DefaultClient.Do(uReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var uInfo struct {
+		Available bool   `json:"available"`
+		SHA256    string `json:"sha256"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&uInfo)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !uInfo.Available || len(uInfo.SHA256) != 64 {
+		t.Fatalf("update check failed status=%d info=%+v", resp.StatusCode, uInfo)
 	}
 	resp, _ = http.Post(base+"/api/device/login", "application/json", strings.NewReader(`{"username":"admin","password":"adminpass123","name":"Node-6","os":"linux","arch":"amd64"}`))
 	resp.Body.Close()

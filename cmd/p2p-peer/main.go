@@ -1719,9 +1719,14 @@ func main() {
 	stunList := flag.String("stun", "", "Comma-separated custom STUN servers")
 	punchTimeout := flag.Duration("punch-timeout", 2500*time.Millisecond, "P2P UDP hole punch timeout")
 	disableUDP := flag.Bool("disable-udp", false, "Disable UDP P2P and force 443 WSS relay")
+	updateOnly := flag.Bool("update", false, "Check and apply client update from server, then exit")
+	noAutoUpdate := flag.Bool("no-auto-update", strings.EqualFold(os.Getenv("P2P_NO_AUTO_UPDATE"), "true") || os.Getenv("P2P_NO_AUTO_UPDATE") == "1", "Disable automatic self-update check on startup")
 	flag.Parse()
 
 	interactive := flag.NFlag() == 0
+	selfExe, _ := resolveSelfExecutable()
+	cleanupOldBinary(selfExe)
+
 	cfgPath := *configFlag
 	if cfgPath == "" {
 		cfgPath = defaultConfigPath()
@@ -1773,6 +1778,12 @@ func main() {
 	}
 
 	// Authenticate if no saved device token yet
+	if *updateOnly && (cfg.DeviceToken == "" || cfg.DeviceID == "") {
+		log.Printf("[update] 尚未绑定设备，请先直接运行一次完成登录后再执行 -update")
+		pauseBeforeExitIfWindows(interactive)
+		os.Exit(1)
+	}
+
 	if cfg.DeviceToken == "" || cfg.DeviceID == "" || *relogin {
 		var devID, devName, devTok, accKey, uname string
 		if *userFlag != "" && *passFlag != "" {
@@ -1798,6 +1809,35 @@ func main() {
 		}
 	} else if *exposeFlag != "" || *serverFlag != "" {
 		_ = saveConfig(cfgPath, cfg)
+	}
+
+	// Auto-update on startup (or explicit -update command)
+	if selfExe != "" && (*updateOnly || (!*noAutoUpdate && os.Getenv("P2P_SKIP_UPDATE") != "1")) {
+		updated, newSHA, uErr := checkAndSelfUpdate(cfg.Server, cfg.DeviceToken, selfExe, runtime.GOOS, runtime.GOARCH)
+		if *updateOnly {
+			if uErr != nil {
+				log.Printf("[update] 更新失败: %v", uErr)
+				pauseBeforeExitIfWindows(interactive)
+				os.Exit(1)
+			}
+			if updated {
+				log.Printf("[update] 已更新至最新版本 (SHA256 %s)", shortHash(newSHA))
+			} else {
+				log.Printf("[update] 当前已是最新版本 (SHA256 %s)", shortHash(newSHA))
+			}
+			return
+		}
+		if uErr != nil {
+			log.Printf("[update] 检查/自动更新跳过: %v（将继续运行当前版本）", uErr)
+		} else if updated {
+			log.Printf("[update] 更新完成 (SHA256 %s)，正在自动拉起新版本...", shortHash(newSHA))
+			if err := relaunchUpdated(selfExe, os.Args[1:]); err != nil {
+				log.Printf("[update] 自动拉起新版本失败: %v（请手动重新打开程序）", err)
+				pauseBeforeExitIfWindows(interactive)
+				os.Exit(1)
+			}
+			return
+		}
 	}
 
 	var stuns []string

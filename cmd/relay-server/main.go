@@ -71,6 +71,12 @@ type sseEvent struct {
 	data string
 }
 
+type cachedHash struct {
+	size    int64
+	modNano int64
+	sha256  string
+}
+
 type appServer struct {
 	store         *store.Store
 	legacy        *legacyRelay
@@ -88,6 +94,9 @@ type appServer struct {
 
 	speedMu     sync.Mutex
 	activeSpeed map[string]time.Time // userID -> expiration of active speed test
+
+	hashMu    sync.Mutex
+	hashCache map[string]cachedHash
 
 	relayMu sync.Mutex
 	relays  map[string]*relayPair
@@ -111,6 +120,7 @@ func newAppServer(st *store.Store, prefix, legacyToken, downloadDir string, allo
 		peers:         make(map[string]map[string]*livePeer),
 		sseSubs:       make(map[string]map[chan sseEvent]struct{}),
 		activeSpeed:   make(map[string]time.Time),
+		hashCache:     make(map[string]cachedHash),
 		relays:        make(map[string]*relayPair),
 	}
 }
@@ -430,6 +440,10 @@ func (s *appServer) handler() http.Handler {
 			s.handleMeshWS(w, r)
 		case p == "/api/mesh/relay":
 			s.handleMeshRelayWS(w, r)
+		case p == "/api/mesh/update/check" && r.Method == http.MethodGet:
+			s.handleMeshUpdateCheck(w, r)
+		case p == "/api/mesh/update/download" && r.Method == http.MethodGet:
+			s.handleMeshUpdateDownload(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -1053,10 +1067,12 @@ func (s *appServer) handleRuleDelete(w http.ResponseWriter, r *http.Request, rul
 var downloadableClients = []struct {
 	Filename string
 	Label    string
+	OS       string
+	Arch     string
 }{
-	{"p2p-peer-windows-amd64.exe", "Windows 64位 (双击自动登录组网)"},
-	{"p2p-peer-linux-amd64", "Linux x86_64 (Ubuntu / Debian / CentOS / WSL)"},
-	{"p2p-peer-linux-arm64", "Linux ARM64 (树莓派 / ARM 云主机)"},
+	{"p2p-peer-windows-amd64.exe", "Windows 64位 (双击自动登录组网)", "windows", "amd64"},
+	{"p2p-peer-linux-amd64", "Linux x86_64 (Ubuntu / Debian / CentOS / WSL)", "linux", "amd64"},
+	{"p2p-peer-linux-arm64", "Linux ARM64 (树莓派 / ARM 云主机)", "linux", "arm64"},
 }
 
 func fileSHA256(path string) (string, error) {
@@ -1072,6 +1088,89 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func (s *appServer) cachedFileSHA256(path string, st os.FileInfo) (string, error) {
+	s.hashMu.Lock()
+	if ent, ok := s.hashCache[path]; ok && ent.size == st.Size() && ent.modNano == st.ModTime().UnixNano() {
+		s.hashMu.Unlock()
+		return ent.sha256, nil
+	}
+	s.hashMu.Unlock()
+
+	sum, err := fileSHA256(path)
+	if err != nil {
+		return "", err
+	}
+	s.hashMu.Lock()
+	s.hashCache[path] = cachedHash{
+		size:    st.Size(),
+		modNano: st.ModTime().UnixNano(),
+		sha256:  sum,
+	}
+	s.hashMu.Unlock()
+	return sum, nil
+}
+
+func clientFilenameForPlatform(osName, arch string) (string, bool) {
+	osName = strings.ToLower(strings.TrimSpace(osName))
+	arch = strings.ToLower(strings.TrimSpace(arch))
+	for _, entry := range downloadableClients {
+		if entry.OS == osName && entry.Arch == arch {
+			return entry.Filename, true
+		}
+	}
+	return "", false
+}
+
+func (s *appServer) handleMeshUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.authDeviceFromRequest(r); !ok {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	filename, ok := clientFilenameForPlatform(r.URL.Query().Get("os"), r.URL.Query().Get("arch"))
+	if !ok {
+		writeJSON(w, http.StatusOK, map[string]any{"available": false})
+		return
+	}
+	full := filepath.Join(s.downloadDir, filename)
+	st, err := os.Stat(full)
+	if err != nil || st.IsDir() {
+		writeJSON(w, http.StatusOK, map[string]any{"available": false})
+		return
+	}
+	sum, err := s.cachedFileSHA256(full, st)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "hash error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"available":  true,
+		"filename":   filename,
+		"sha256":     sum,
+		"size":       st.Size(),
+		"updated_at": st.ModTime().Unix(),
+	})
+}
+
+func (s *appServer) handleMeshUpdateDownload(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := s.authDeviceFromRequest(r); !ok {
+		writeErr(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	filename, ok := clientFilenameForPlatform(r.URL.Query().Get("os"), r.URL.Query().Get("arch"))
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	full := filepath.Join(s.downloadDir, filename)
+	if _, err := os.Stat(full); err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	w.Header().Set("Cache-Control", "no-store")
+	http.ServeFile(w, r, full)
+}
+
 func (s *appServer) handleDownloadsList(w http.ResponseWriter, r *http.Request) {
 	u, ok := s.authUserFromRequest(r)
 	if !ok {
@@ -1085,7 +1184,7 @@ func (s *appServer) handleDownloadsList(w http.ResponseWriter, r *http.Request) 
 		if err != nil || st.IsDir() {
 			continue
 		}
-		sum, _ := fileSHA256(full)
+		sum, _ := s.cachedFileSHA256(full, st)
 		items = append(items, map[string]any{
 			"filename": entry.Filename,
 			"label":    entry.Label,
