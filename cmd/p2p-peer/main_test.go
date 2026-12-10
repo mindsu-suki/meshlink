@@ -545,3 +545,157 @@ func TestSelfUpdateCheckDownloadAndChecksumGuard(t *testing.T) {
 		t.Fatal("expected cleanupOldBinary to remove .old")
 	}
 }
+
+func TestUDPRebindRotatesPortAndAutoTriggersOnFailures(t *testing.T) {
+	stunAddr := startLocalSTUN(t)
+	st, u, srv := startTestMeshRelay(t)
+	defer srv.Close()
+
+	echoB := startTCPEcho(t, "ECHO-REBIND")
+	devA, tokA, _, err := st.BindDevice(u.ID, "PeerA", "linux", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devB, tokB, _, err := st.BindDevice(u.ID, "PeerB", "linux", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if devA.ID > devB.ID {
+		devA, devB = devB, devA
+		tokA, tokB = tokB, tokA
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	appA, err := newPeerApp(&PeerConfig{
+		Server:      srv.URL,
+		DeviceID:    devA.ID,
+		DeviceName:  devA.Name,
+		DeviceToken: tokA,
+		AccountKey:  u.AccountKey,
+		AutoMap:     false,
+	}, peerOptions{
+		stuns:          []string{stunAddr},
+		punchTimeout:   350 * time.Millisecond,
+		rebindCooldown: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appA.Close()
+	go func() { _ = appA.Run(ctx) }()
+
+	appB, err := newPeerApp(&PeerConfig{
+		Server:      srv.URL,
+		DeviceID:    devB.ID,
+		DeviceName:  devB.Name,
+		DeviceToken: tokB,
+		AccountKey:  u.AccountKey,
+		AutoMap:     false,
+		Expose:      []proto.ExposedService{{Name: "ssh", Target: echoB}},
+	}, peerOptions{
+		stuns:          []string{stunAddr},
+		punchTimeout:   350 * time.Millisecond,
+		rebindCooldown: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer appB.Close()
+	go func() { _ = appB.Run(ctx) }()
+
+	waitP2P := func(label string) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			appA.meshMu.RLock()
+			pl := appA.peers[devB.ID]
+			appA.meshMu.RUnlock()
+			if pl != nil && pl.getQUIC() != nil {
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		t.Fatalf("%s: timed out waiting for P2P link", label)
+	}
+
+	// 1. Initial P2P connection established
+	waitP2P("initial")
+	origPortA := appA.getUDP().rawUDP.LocalAddr().String()
+
+	// 2. Simulate half-open drop on responder B and verify initiator A honors punch_go
+	appA.meshMu.RLock()
+	plAB := appA.peers[devB.ID]
+	appA.meshMu.RUnlock()
+	plAB.mu.Lock()
+	plAB.quicSince = time.Now().Add(-10 * time.Second)
+	oldQC := plAB.quicConn
+	plAB.mu.Unlock()
+
+	appB.meshMu.RLock()
+	plBA := appB.peers[devA.ID]
+	appB.meshMu.RUnlock()
+	plBA.clearQUIC(nil, "simulated drop")
+	appB.requestPunch(devA.ID, true)
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if cur := plAB.getQUIC(); cur != nil && cur != oldQC && plBA.getQUIC() != nil {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if cur := plAB.getQUIC(); cur == nil || cur == oldQC {
+		t.Fatal("initiator A failed to replace stale QUIC on responder punch_req")
+	}
+
+	// 3. Clear QUIC and trigger 2 consecutive punch failures against an unreachable address
+	//    -> must automatically rotate appA's local UDP port and re-probe STUN
+	plAB.clearQUIC(nil, "blackhole")
+	plBA.clearQUIC(nil, "blackhole")
+	deadMsg := proto.MeshMsg{
+		Type:         "punch_go",
+		PeerDeviceID: devB.ID,
+		PeerUDPAddr:  "127.0.0.1:1",
+		PeerCert:     appB.certHex,
+		Nonce:        "dead-nonce-1",
+		InitiatorID:  devA.ID,
+	}
+	appA.handlePunchGo(ctx, deadMsg)
+	deadMsg.Nonce = "dead-nonce-2"
+	appA.handlePunchGo(ctx, deadMsg)
+
+	var newPortA string
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if uStack := appA.getUDP(); uStack != nil {
+			cur := uStack.rawUDP.LocalAddr().String()
+			if cur != origPortA {
+				newPortA = cur
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if newPortA == "" || newPortA == origPortA {
+		t.Fatalf("expected automatic UDP port rotation after 2 failures, still on %s", origPortA)
+	}
+	t.Logf("auto UDP port rotation succeeded: %s -> %s", origPortA, newPortA)
+
+	// 4. After port rotation, P2P must recover automatically and carry traffic
+	waitP2P("post-rebind")
+	stream, mode, err := appA.openStreamToPeer(devB.ID, "ssh")
+	if err != nil {
+		t.Fatalf("openStreamToPeer post-rebind failed: %v", err)
+	}
+	defer stream.Close()
+	if mode != "P2P 直连" {
+		t.Fatalf("expected P2P 直连 post-rebind, got %s", mode)
+	}
+	_, _ = stream.Write([]byte("ping"))
+	got, err := io.ReadAll(stream)
+	if err != nil || string(got) != "ECHO-REBIND:ping" {
+		t.Fatalf("post-rebind echo mismatch: data=%q err=%v", string(got), err)
+	}
+}

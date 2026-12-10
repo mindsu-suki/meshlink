@@ -212,3 +212,73 @@ func TestSpeedTestAndPingProtocol(t *testing.T) {
 	t.Logf("speedtest ok: rtt=%.2fms ul=%.1fMbps dl=%.1fMbps updates=%d",
 		final.RTTMs, final.UploadMbps, final.DownloadMbps, len(phases))
 }
+
+func TestMuxPacketConnBuffersPoolAndSetToken(t *testing.T) {
+	raw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := NewMuxPacketConn(raw, "tok-v1")
+	defer mux.Close()
+
+	var pc net.PacketConn = mux
+	rb, ok := pc.(interface{ SetReadBuffer(int) error })
+	if !ok {
+		t.Fatal("MuxPacketConn must implement SetReadBuffer for quic-go")
+	}
+	wb, ok := pc.(interface{ SetWriteBuffer(int) error })
+	if !ok {
+		t.Fatal("MuxPacketConn must implement SetWriteBuffer for quic-go")
+	}
+	if err := rb.SetReadBuffer(2 * 1024 * 1024); err != nil {
+		t.Fatalf("SetReadBuffer failed: %v", err)
+	}
+	if err := wb.SetWriteBuffer(2 * 1024 * 1024); err != nil {
+		t.Fatalf("SetWriteBuffer failed: %v", err)
+	}
+
+	// Verify SetToken updates HMAC punch verification cleanly
+	mux.SetToken("tok-v2")
+	mux.AddPunchNonce("nonce-v2", time.Minute)
+	sender, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sender.Close()
+	dst := raw.LocalAddr().(*net.UDPAddr)
+
+	if _, err := sender.WriteToUDP(MakePunchPacket("tok-v2", "nonce-v2"), dst); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-mux.PunchEvents():
+		if ev.Nonce != "nonce-v2" {
+			t.Fatalf("unexpected nonce %q", ev.Nonce)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not receive punch after SetToken")
+	}
+
+	// Verify pooled QUIC datagrams round-trip intact
+	payload := bytes.Repeat([]byte{0xab}, 1200)
+	const burst = 64
+	for i := 0; i < burst; i++ {
+		if _, err := sender.WriteToUDP(payload, dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readBuf := make([]byte, 2048)
+	_ = mux.SetReadDeadline(time.Now().Add(2 * time.Second))
+	for i := 0; i < burst; i++ {
+		n, _, err := mux.ReadFrom(readBuf)
+		if err != nil {
+			t.Fatalf("ReadFrom #%d failed: %v", i, err)
+		}
+		if n != len(payload) || !bytes.Equal(readBuf[:n], payload) {
+			t.Fatalf("payload mismatch on packet #%d (len=%d)", i, n)
+		}
+	}
+	if dropped := mux.DroppedQUICPackets(); dropped != 0 {
+		t.Fatalf("unexpected dropped QUIC packets: %d", dropped)
+	}
+}

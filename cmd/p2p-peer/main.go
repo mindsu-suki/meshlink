@@ -31,25 +31,69 @@ import (
 )
 
 type peerOptions struct {
-	stuns        []string
-	punchTimeout time.Duration
-	disableUDP   bool
-	configPath   string
+	stuns          []string
+	punchTimeout   time.Duration
+	rebindCooldown time.Duration
+	disableUDP     bool
+	configPath     string
+}
+
+func defaultPeerQUICConfig() *quic.Config {
+	return &quic.Config{
+		KeepAlivePeriod:                8 * time.Second,
+		MaxIdleTimeout:                 20 * time.Second,
+		InitialPacketSize:              1200,
+		DisablePathMTUDiscovery:        true,
+		InitialStreamReceiveWindow:     512 * 1024,
+		MaxStreamReceiveWindow:         2 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 1024 * 1024,
+		MaxConnectionReceiveWindow:     4 * 1024 * 1024,
+	}
+}
+
+type udpStack struct {
+	rawUDP  *net.UDPConn
+	muxConn *proto.MuxPacketConn
+	tr      *quic.Transport
+	ql      *quic.Listener
+	cancel  context.CancelFunc
+}
+
+func (u *udpStack) close() {
+	if u == nil {
+		return
+	}
+	if u.cancel != nil {
+		u.cancel()
+	}
+	if u.ql != nil {
+		_ = u.ql.Close()
+	}
+	if u.tr != nil {
+		_ = u.tr.Close()
+	}
+	if u.muxConn != nil {
+		_ = u.muxConn.Close()
+	}
 }
 
 type peerLink struct {
-	mu          sync.Mutex
-	info        proto.PeerInfo
-	quicConn    quic.Connection
-	quicRTTMs   int
-	quicRemote  string
-	relaySess   *yamux.Session
-	relayWS     *websocket.Conn
-	relayRTTMs  int
-	failCount   int
-	nextAttempt time.Time
-	punching    bool
-	quicNotify  chan struct{}
+	mu            sync.Mutex
+	info          proto.PeerInfo
+	quicConn      quic.Connection
+	quicRTTMs     int
+	quicRemote    string
+	quicSince     time.Time
+	quicPingFails int
+	relaySess     *yamux.Session
+	relayWS       *websocket.Conn
+	relayRTTMs    int
+	failCount     int
+	respFailCount int
+	nextAttempt   time.Time
+	lastPunchReq  time.Time
+	punching      bool
+	quicNotify    chan struct{}
 
 	relayOpMu sync.Mutex
 }
@@ -70,6 +114,8 @@ func (pl *peerLink) getQUIC() quic.Connection {
 			pl.quicConn = nil
 			pl.quicRTTMs = 0
 			pl.quicRemote = ""
+			pl.quicSince = time.Time{}
+			pl.quicPingFails = 0
 		default:
 			return pl.quicConn
 		}
@@ -83,7 +129,10 @@ func (pl *peerLink) setQUIC(qc quic.Connection, rttMs int, remote string) {
 	pl.quicConn = qc
 	pl.quicRTTMs = rttMs
 	pl.quicRemote = remote
+	pl.quicSince = time.Now()
+	pl.quicPingFails = 0
 	pl.failCount = 0
+	pl.respFailCount = 0
 	pl.nextAttempt = time.Time{}
 	close(pl.quicNotify)
 	pl.quicNotify = make(chan struct{})
@@ -93,7 +142,7 @@ func (pl *peerLink) setQUIC(qc quic.Connection, rttMs int, remote string) {
 	}
 }
 
-func (pl *peerLink) clearQUIC(match quic.Connection, reason string) {
+func (pl *peerLink) clearQUIC(match quic.Connection, reason string) bool {
 	pl.mu.Lock()
 	var old quic.Connection
 	if pl.quicConn != nil && (match == nil || pl.quicConn == match) {
@@ -101,11 +150,42 @@ func (pl *peerLink) clearQUIC(match quic.Connection, reason string) {
 		pl.quicConn = nil
 		pl.quicRTTMs = 0
 		pl.quicRemote = ""
+		pl.quicSince = time.Time{}
+		pl.quicPingFails = 0
 	}
 	pl.mu.Unlock()
 	if old != nil {
 		_ = old.CloseWithError(0, reason)
+		return true
 	}
+	return false
+}
+
+func (pl *peerLink) quicAge() time.Duration {
+	pl.mu.Lock()
+	defer pl.mu.Unlock()
+	if pl.quicConn == nil || pl.quicSince.IsZero() {
+		return 0
+	}
+	return time.Since(pl.quicSince)
+}
+
+func (pl *peerLink) recordQUICPingFail(match quic.Connection) int {
+	pl.mu.Lock()
+	defer pl.mu.Unlock()
+	if pl.quicConn == nil || pl.quicConn != match {
+		return 0
+	}
+	pl.quicPingFails++
+	return pl.quicPingFails
+}
+
+func (pl *peerLink) resetQUICPingFails(match quic.Connection) {
+	pl.mu.Lock()
+	if pl.quicConn == match {
+		pl.quicPingFails = 0
+	}
+	pl.mu.Unlock()
 }
 
 func (pl *peerLink) waitQUICChan() <-chan struct{} {
@@ -176,14 +256,14 @@ func (pl *peerLink) setLiveRTT(mode string, ms int) bool {
 	return changed
 }
 
-func (pl *peerLink) recordPunchFailure() time.Duration {
+func (pl *peerLink) recordPunchFailure() (time.Duration, int) {
 	pl.mu.Lock()
 	defer pl.mu.Unlock()
 	pl.failCount++
 	var d time.Duration
 	switch pl.failCount {
 	case 1:
-		d = 15 * time.Second
+		d = 10 * time.Second
 	case 2:
 		d = 30 * time.Second
 	case 3:
@@ -192,12 +272,26 @@ func (pl *peerLink) recordPunchFailure() time.Duration {
 		d = 120 * time.Second
 	}
 	pl.nextAttempt = time.Now().Add(d)
-	return d
+	return d, pl.failCount
+}
+
+func (pl *peerLink) recordRespPunchFailure() int {
+	pl.mu.Lock()
+	defer pl.mu.Unlock()
+	pl.respFailCount++
+	return pl.respFailCount
+}
+
+func (pl *peerLink) clearNextAttempt() {
+	pl.mu.Lock()
+	pl.nextAttempt = time.Time{}
+	pl.mu.Unlock()
 }
 
 func (pl *peerLink) resetBackoff() {
 	pl.mu.Lock()
 	pl.failCount = 0
+	pl.respFailCount = 0
 	pl.nextAttempt = time.Time{}
 	pl.mu.Unlock()
 }
@@ -256,10 +350,16 @@ type peerApp struct {
 	cert    tls.Certificate
 	certHex string
 
-	rawUDP  *net.UDPConn
-	muxConn *proto.MuxPacketConn
-	tr      *quic.Transport
-	ql      *quic.Listener
+	udpMu  sync.RWMutex
+	udp    *udpStack
+	runCtx context.Context
+
+	rebindMu   sync.Mutex
+	lastRebind time.Time
+
+	stunMu        sync.Mutex
+	lastMapped    string
+	lastSTUNStack *udpStack
 
 	ctrlMu sync.Mutex
 	ctrlWS *websocket.Conn
@@ -327,29 +427,161 @@ func newPeerApp(cfg *PeerConfig, opts peerOptions) (*peerApp, error) {
 	}
 
 	if !opts.disableUDP {
-		rawUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		u, err := app.createUDPStack()
 		if err != nil {
-			return nil, fmt.Errorf("listen udp: %w", err)
+			return nil, err
 		}
-		muxConn := proto.NewMuxPacketConn(rawUDP, cfg.AccountKey)
-		tr := &quic.Transport{Conn: muxConn}
-		tlsCfg := proto.ServerTLSConfigMulti(cert, app.isAllowedPeerCert)
-		quicCfg := &quic.Config{
-			KeepAlivePeriod: 10 * time.Second,
-			MaxIdleTimeout:  30 * time.Second,
-		}
-		ql, err := tr.Listen(tlsCfg, quicCfg)
-		if err != nil {
-			_ = tr.Close()
-			_ = muxConn.Close()
-			return nil, fmt.Errorf("quic listen: %w", err)
-		}
-		app.rawUDP = rawUDP
-		app.muxConn = muxConn
-		app.tr = tr
-		app.ql = ql
+		app.udp = u
 	}
 	return app, nil
+}
+
+func (a *peerApp) createUDPStack() (*udpStack, error) {
+	rawUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		return nil, fmt.Errorf("listen udp: %w", err)
+	}
+	_ = rawUDP.SetReadBuffer(4 * 1024 * 1024)
+	_ = rawUDP.SetWriteBuffer(4 * 1024 * 1024)
+	muxConn := proto.NewMuxPacketConn(rawUDP, a.getAccountKey())
+	tr := &quic.Transport{Conn: muxConn}
+	tlsCfg := proto.ServerTLSConfigMulti(a.cert, a.isAllowedPeerCert)
+	ql, err := tr.Listen(tlsCfg, defaultPeerQUICConfig())
+	if err != nil {
+		_ = tr.Close()
+		_ = muxConn.Close()
+		return nil, fmt.Errorf("quic listen: %w", err)
+	}
+	return &udpStack{
+		rawUDP:  rawUDP,
+		muxConn: muxConn,
+		tr:      tr,
+		ql:      ql,
+	}, nil
+}
+
+func (a *peerApp) startUDPStackLocked(parentCtx context.Context, u *udpStack) {
+	if u == nil || u.cancel != nil {
+		return
+	}
+	stackCtx, cancel := context.WithCancel(parentCtx)
+	u.cancel = cancel
+	go a.acceptQUIC(stackCtx, u)
+	go a.dispatchPunchEvents(stackCtx, u)
+}
+
+func (a *peerApp) getUDP() *udpStack {
+	a.udpMu.RLock()
+	u := a.udp
+	a.udpMu.RUnlock()
+	return u
+}
+
+func (a *peerApp) isClosed() bool {
+	select {
+	case <-a.closedCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *peerApp) hasAnyActiveQUIC() bool {
+	a.meshMu.RLock()
+	defer a.meshMu.RUnlock()
+	for _, pl := range a.peers {
+		if pl.getQUIC() != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *peerApp) rebindUDP(ctx context.Context, respectCooldown bool) (string, string, bool, error) {
+	if a.opts.disableUDP || a.isClosed() {
+		return "", "", false, nil
+	}
+	a.rebindMu.Lock()
+	defer a.rebindMu.Unlock()
+
+	if a.isClosed() || a.hasAnyActiveQUIC() {
+		return "", "", false, nil
+	}
+	if respectCooldown {
+		cooldown := a.opts.rebindCooldown
+		if cooldown <= 0 {
+			cooldown = 30 * time.Second
+		}
+		if !a.lastRebind.IsZero() && time.Since(a.lastRebind) < cooldown {
+			return "", "", false, nil
+		}
+	}
+
+	newStack, err := a.createUDPStack()
+	if err != nil {
+		return "", "", false, err
+	}
+
+	a.udpMu.Lock()
+	if a.isClosed() {
+		a.udpMu.Unlock()
+		newStack.close()
+		return "", "", false, net.ErrClosed
+	}
+	baseCtx := a.runCtx
+	if baseCtx == nil {
+		baseCtx = ctx
+	}
+	oldStack := a.udp
+	a.startUDPStackLocked(baseCtx, newStack)
+	a.udp = newStack
+	a.udpMu.Unlock()
+
+	a.lastRebind = time.Now()
+	oldAddr := ""
+	if oldStack != nil && oldStack.rawUDP != nil {
+		oldAddr = oldStack.rawUDP.LocalAddr().String()
+	}
+	newAddr := ""
+	if newStack.rawUDP != nil {
+		newAddr = newStack.rawUDP.LocalAddr().String()
+	}
+	if oldStack != nil {
+		oldStack.close()
+	}
+	return oldAddr, newAddr, true, nil
+}
+
+func (a *peerApp) maybeRebindUDP(ctx context.Context, peerID string, failCount int, retryImmediate bool) {
+	oldLocal, newLocal, didRebind, err := a.rebindUDP(ctx, true)
+	if err != nil {
+		log.Printf("[p2p] 重建 UDP 端口失败: %v", err)
+		return
+	}
+	if !didRebind {
+		return
+	}
+	log.Printf("[p2p] 连续 %d 次打洞失败，自动重建本地 UDP 端口 (%s -> %s) 突破旧五元组黑洞", failCount, oldLocal, newLocal)
+	mapped, _, err := a.probeAndReportSTUN(true, true)
+	if err != nil || mapped == "" {
+		return
+	}
+	if retryImmediate && peerID != "" {
+		a.meshMu.RLock()
+		pl := a.peers[peerID]
+		a.meshMu.RUnlock()
+		if pl != nil {
+			pl.clearNextAttempt()
+		}
+		select {
+		case <-time.After(150 * time.Millisecond):
+		case <-ctx.Done():
+			return
+		case <-a.closedCh:
+			return
+		}
+		a.requestPunch(peerID, true)
+	}
 }
 
 func (a *peerApp) Close() {
@@ -376,15 +608,11 @@ func (a *peerApp) Close() {
 		}
 		a.meshMu.Unlock()
 
-		if a.ql != nil {
-			_ = a.ql.Close()
-		}
-		if a.tr != nil {
-			_ = a.tr.Close()
-		}
-		if a.muxConn != nil {
-			_ = a.muxConn.Close()
-		}
+		a.udpMu.Lock()
+		u := a.udp
+		a.udp = nil
+		a.udpMu.Unlock()
+		u.close()
 	})
 }
 
@@ -413,23 +641,25 @@ func (a *peerApp) getAccountKey() string {
 }
 
 func (a *peerApp) Run(ctx context.Context) error {
-	if a.ql != nil {
-		go a.acceptQUIC(ctx)
-		go a.dispatchPunchEvents(ctx)
+	a.udpMu.Lock()
+	a.runCtx = ctx
+	if a.udp != nil {
+		a.startUDPStackLocked(ctx, a.udp)
 	}
+	a.udpMu.Unlock()
 	go a.statusReportLoop(ctx)
 
 	return a.runControlLoop(ctx)
 }
 
-func (a *peerApp) dispatchPunchEvents(ctx context.Context) {
+func (a *peerApp) dispatchPunchEvents(ctx context.Context, u *udpStack) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-a.closedCh:
 			return
-		case ev, ok := <-a.muxConn.PunchEvents():
+		case ev, ok := <-u.muxConn.PunchEvents():
 			if !ok {
 				return
 			}
@@ -446,9 +676,9 @@ func (a *peerApp) dispatchPunchEvents(ctx context.Context) {
 	}
 }
 
-func (a *peerApp) registerPunchChan(nonce string) (chan proto.PunchEvent, func()) {
+func (a *peerApp) registerPunchChan(u *udpStack, nonce string) (chan proto.PunchEvent, func()) {
 	ch := make(chan proto.PunchEvent, 16)
-	a.muxConn.AddPunchNonce(nonce, 90*time.Second)
+	u.muxConn.AddPunchNonce(nonce, 90*time.Second)
 	a.punchMu.Lock()
 	a.punchChans[nonce] = ch
 	a.punchMu.Unlock()
@@ -458,13 +688,13 @@ func (a *peerApp) registerPunchChan(nonce string) (chan proto.PunchEvent, func()
 			delete(a.punchChans, nonce)
 		}
 		a.punchMu.Unlock()
-		a.muxConn.RemovePunchNonce(nonce)
+		u.muxConn.RemovePunchNonce(nonce)
 	}
 }
 
-func (a *peerApp) acceptQUIC(ctx context.Context) {
+func (a *peerApp) acceptQUIC(ctx context.Context, u *udpStack) {
 	for {
-		conn, err := a.ql.Accept(ctx)
+		conn, err := u.ql.Accept(ctx)
 		if err != nil {
 			return
 		}
@@ -489,8 +719,18 @@ func (a *peerApp) acceptQUIC(ctx context.Context) {
 		log.Printf("[p2p] 收到对端直连(mTLS已验): %s <- %s", pl.info.Name, conn.RemoteAddr())
 		pl.setQUIC(conn, 0, conn.RemoteAddr().String())
 		a.triggerStatusReport()
-		go a.serveQUICStreams(ctx, peerID, conn)
+		go a.serveQUICStreams(a.runCtxOr(ctx), peerID, conn)
 	}
+}
+
+func (a *peerApp) runCtxOr(fallback context.Context) context.Context {
+	a.udpMu.RLock()
+	c := a.runCtx
+	a.udpMu.RUnlock()
+	if c != nil {
+		return c
+	}
+	return fallback
 }
 
 func (a *peerApp) serveQUICStreams(ctx context.Context, peerID string, conn quic.Connection) {
@@ -501,7 +741,19 @@ func (a *peerApp) serveQUICStreams(ctx context.Context, peerID string, conn quic
 			pl := a.peers[peerID]
 			a.meshMu.RUnlock()
 			if pl != nil {
-				pl.clearQUIC(conn, "closed")
+				pl.mu.Lock()
+				peerName := pl.info.Name
+				peerOnline := pl.info.Online
+				pl.mu.Unlock()
+				if peerName == "" {
+					peerName = peerID
+				}
+				if pl.clearQUIC(conn, "closed") {
+					log.Printf("[p2p] 与 %s (%s) P2P 直连断开: %v", peerName, conn.RemoteAddr(), err)
+					if peerOnline && ctx.Err() == nil && !a.isClosed() {
+						go a.requestPunch(peerID, false)
+					}
+				}
 			}
 			a.triggerStatusReport()
 			return
@@ -699,7 +951,7 @@ func (a *peerApp) runControlLoop(ctx context.Context) error {
 			case "relay_accept":
 				go a.handleRelayAccept(ctx, msg)
 			case "repunch":
-				a.handleRepunchRequest()
+				go a.handleRepunchRequest(ctx)
 			case "speed_test_start":
 				go a.runSpeedTest(ctx, msg.SpeedTestID, msg.TargetDeviceID, msg.DurationMs)
 			case "revoked":
@@ -735,7 +987,7 @@ func (a *peerApp) runControlLoop(ctx context.Context) error {
 }
 
 func (a *peerApp) runSTUNLoop(stopCh <-chan struct{}) {
-	if a.opts.disableUDP || a.muxConn == nil {
+	if a.opts.disableUDP || a.getUDP() == nil {
 		a.meshMu.Lock()
 		a.stunDone = true
 		a.localUDP = ""
@@ -749,57 +1001,11 @@ func (a *peerApp) runSTUNLoop(stopCh <-chan struct{}) {
 		return
 	}
 
-	lastMapped := ""
 	first := true
 	report := func() {
-		var (
-			mapped  string
-			summary string
-			err     error
-		)
-		if first {
-			mapped, summary, err = a.muxConn.ProbeNATMapping(a.opts.stuns, 2500*time.Millisecond)
-		} else {
-			mapped, err = a.muxConn.DiscoverPublicUDP(a.opts.stuns, 2500*time.Millisecond)
-		}
-		if err != nil {
-			a.meshMu.Lock()
-			a.stunDone = true
-			a.localUDP = ""
-			a.natType = "UDP受限"
-			a.meshMu.Unlock()
-			if first || lastMapped != "" {
-				log.Printf("[stun] 探测失败(将自动走 443 WSS 中转): %v", err)
-				lastMapped = ""
-				first = false
-				_ = a.sendControl(proto.MeshMsg{Type: "stun_update", NATType: "UDP受限", CertSHA256: a.certHex})
-			}
-			return
-		}
-		changed := first || mapped != lastMapped
-		a.meshMu.Lock()
-		a.stunDone = true
-		a.localUDP = mapped
-		if first && summary != "" {
-			a.natType = summary
-		}
-		nat := a.natType
-		a.meshMu.Unlock()
-
-		if first {
-			log.Printf("[stun] 本地公网 UDP: %s [%s]", mapped, summary)
-		} else if mapped != lastMapped {
-			log.Printf("[stun] 本地公网 UDP 变更: %s -> %s", lastMapped, mapped)
-		}
-		if changed {
-			lastMapped = mapped
-			first = false
-			_ = a.sendControl(proto.MeshMsg{
-				Type:       "stun_update",
-				UDPAddr:    mapped,
-				NATType:    nat,
-				CertSHA256: a.certHex,
-			})
+		_, changed, err := a.probeAndReportSTUN(first, first)
+		first = false
+		if err == nil && changed {
 			a.triggerInitialPunches()
 		}
 	}
@@ -815,6 +1021,105 @@ func (a *peerApp) runSTUNLoop(stopCh <-chan struct{}) {
 			return
 		}
 	}
+}
+
+func (a *peerApp) probeAndReportSTUN(forceProbeNAT, alwaysReport bool) (string, bool, error) {
+	a.stunMu.Lock()
+	defer a.stunMu.Unlock()
+
+	u := a.getUDP()
+	if a.opts.disableUDP || u == nil {
+		return "", false, errors.New("udp disabled")
+	}
+
+	stackChanged := u != a.lastSTUNStack
+	needFullProbe := forceProbeNAT || stackChanged || a.lastMapped == ""
+	var (
+		mapped  string
+		summary string
+		err     error
+	)
+	if needFullProbe {
+		mapped, summary, err = u.muxConn.ProbeNATMapping(a.opts.stuns, 2500*time.Millisecond)
+	} else {
+		mapped, err = u.muxConn.DiscoverPublicUDP(a.opts.stuns, 2500*time.Millisecond)
+	}
+	if err != nil {
+		prev := a.lastMapped
+		a.meshMu.Lock()
+		a.stunDone = true
+		a.localUDP = ""
+		a.natType = "UDP受限"
+		a.meshMu.Unlock()
+		if alwaysReport || prev != "" || stackChanged {
+			log.Printf("[stun] 探测失败(将自动走 443 WSS 中转): %v", err)
+			a.lastMapped = ""
+			a.lastSTUNStack = u
+			_ = a.sendControl(proto.MeshMsg{Type: "stun_update", NATType: "UDP受限", CertSHA256: a.certHex})
+		}
+		return "", false, err
+	}
+
+	prev := a.lastMapped
+	changed := alwaysReport || stackChanged || mapped != prev
+	a.meshMu.Lock()
+	a.stunDone = true
+	a.localUDP = mapped
+	if summary != "" {
+		a.natType = summary
+	}
+	nat := a.natType
+	a.meshMu.Unlock()
+
+	if prev == "" {
+		log.Printf("[stun] 本地公网 UDP: %s [%s]", mapped, nat)
+	} else if mapped != prev {
+		log.Printf("[stun] 本地公网 UDP 变更: %s -> %s [%s]", prev, mapped, nat)
+	}
+
+	a.lastMapped = mapped
+	a.lastSTUNStack = u
+	if changed {
+		_ = a.sendControl(proto.MeshMsg{
+			Type:       "stun_update",
+			UDPAddr:    mapped,
+			NATType:    nat,
+			CertSHA256: a.certHex,
+		})
+	}
+	return mapped, changed, nil
+}
+
+func (a *peerApp) probeQUICOnce(ctx context.Context, qc quic.Connection, timeout time.Duration) (time.Duration, error) {
+	pctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	st, err := qc.OpenStreamSync(pctx)
+	if err != nil {
+		return 0, err
+	}
+	_ = st.SetDeadline(time.Now().Add(timeout))
+	if err := proto.WriteStreamHeader(st, a.getAccountKey(), proto.ServiceBuiltinPing); err != nil {
+		_ = st.Close()
+		return 0, err
+	}
+	return proto.MeasureStreamPing(st)
+}
+
+func (a *peerApp) requestPunch(peerID string, force bool) bool {
+	a.meshMu.RLock()
+	pl := a.peers[peerID]
+	a.meshMu.RUnlock()
+	if pl == nil {
+		return false
+	}
+	pl.mu.Lock()
+	if !force && (pl.punching || time.Since(pl.lastPunchReq) < 2*time.Second) {
+		pl.mu.Unlock()
+		return false
+	}
+	pl.lastPunchReq = time.Now()
+	pl.mu.Unlock()
+	return a.sendControl(proto.MeshMsg{Type: "punch_req", TargetDeviceID: peerID}) == nil
 }
 
 func (a *peerApp) runPingAndMaintainLoop(ctx context.Context, stopCh <-chan struct{}) {
@@ -858,20 +1163,28 @@ func (a *peerApp) probeActiveLinksRTT(ctx context.Context) {
 			return
 		}
 		if qc := pl.getQUIC(); qc != nil {
-			pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			st, err := qc.OpenStreamSync(pctx)
-			cancel()
+			d, err := a.probeQUICOnce(ctx, qc, 4*time.Second)
 			if err == nil {
-				_ = st.SetDeadline(time.Now().Add(3 * time.Second))
-				if err := proto.WriteStreamHeader(st, a.getAccountKey(), proto.ServiceBuiltinPing); err == nil {
-					if d, err := proto.MeasureStreamPing(st); err == nil {
-						ms := int(math.Round(float64(d.Microseconds()) / 1000.0))
-						if pl.setLiveRTT("p2p", ms) {
-							anyChanged = true
+				pl.resetQUICPingFails(qc)
+				ms := int(math.Round(float64(d.Microseconds()) / 1000.0))
+				if pl.setLiveRTT("p2p", ms) {
+					anyChanged = true
+				}
+			} else if ctx.Err() == nil {
+				fails := pl.recordQUICPingFail(qc)
+				if fails >= 2 {
+					pl.mu.Lock()
+					peerName := pl.info.Name
+					peerID := pl.info.ID
+					online := pl.info.Online
+					pl.mu.Unlock()
+					if pl.clearQUIC(qc, "ping timeout") {
+						log.Printf("[p2p] 与 %s 直连探活连续失败 %d 次 (%v)，判定断链并触发重打洞", peerName, fails, err)
+						anyChanged = true
+						if online {
+							go a.requestPunch(peerID, false)
 						}
 					}
-				} else {
-					_ = st.Close()
 				}
 			}
 			continue
@@ -966,6 +1279,9 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 	a.autoMap = msg.AutoMap
 	if msg.AccountKey != "" {
 		a.accountKey = msg.AccountKey
+		if u := a.getUDP(); u != nil {
+			u.muxConn.SetToken(msg.AccountKey)
+		}
 	}
 	a.rules = msg.Rules
 
@@ -988,9 +1304,11 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 			pl.mu.Lock()
 			prevOnline := pl.info.Online
 			prevCert := pl.info.CertSHA256
+			prevUDP := pl.info.UDPAddr
 			pl.info = p
 			restarted := prevOnline && p.Online && prevCert != "" && p.CertSHA256 != "" && prevCert != p.CertSHA256
 			wentOffline := prevOnline && !p.Online
+			udpChanged := prevOnline && p.Online && !restarted && prevUDP != "" && p.UDPAddr != "" && prevUDP != p.UDPAddr
 			pl.mu.Unlock()
 
 			if wentOffline {
@@ -1003,6 +1321,15 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 				pl.clearQUIC(nil, "peer restarted")
 				pl.clearRelay(nil)
 				pl.resetBackoff()
+			} else if udpChanged {
+				log.Printf("[mesh] 同账号设备 %s 公网 UDP 变更 (%s -> %s)，清理旧直连状态", p.Name, prevUDP, p.UDPAddr)
+				pl.clearQUIC(nil, "peer udp changed")
+				pl.mu.Lock()
+				pl.respFailCount = 0
+				if pl.failCount <= 3 {
+					pl.nextAttempt = time.Time{}
+				}
+				pl.mu.Unlock()
 			} else if !prevOnline && p.Online {
 				log.Printf("[mesh] 发现同账号在线设备: %s (%s/%s) udp=%s", p.Name, p.OS, p.Arch, p.UDPAddr)
 				pl.resetBackoff()
@@ -1036,7 +1363,7 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 	a.reconcileListeners()
 
 	for _, peerID := range toPunch {
-		_ = a.sendControl(proto.MeshMsg{Type: "punch_req", TargetDeviceID: peerID})
+		a.requestPunch(peerID, false)
 	}
 	for _, peerID := range toWarmRelay {
 		go func(pid string) {
@@ -1059,12 +1386,16 @@ func (a *peerApp) triggerInitialPunches() {
 	}
 	a.meshMu.RUnlock()
 	for _, pid := range targets {
-		_ = a.sendControl(proto.MeshMsg{Type: "punch_req", TargetDeviceID: pid})
+		a.requestPunch(pid, false)
 	}
 }
 
-func (a *peerApp) handleRepunchRequest() {
+func (a *peerApp) handleRepunchRequest(ctx context.Context) {
 	log.Printf("[p2p] 收到控制台指令：重置退避并重新发起 P2P 打洞")
+	if oldLocal, newLocal, didRebind, err := a.rebindUDP(ctx, false); err == nil && didRebind {
+		log.Printf("[p2p] 手动重打前已重建本地 UDP 端口 (%s -> %s)", oldLocal, newLocal)
+		_, _, _ = a.probeAndReportSTUN(true, true)
+	}
 	a.meshMu.RLock()
 	var targets []string
 	for id, pl := range a.peers {
@@ -1078,7 +1409,7 @@ func (a *peerApp) handleRepunchRequest() {
 	}
 	a.meshMu.RUnlock()
 	for _, pid := range targets {
-		_ = a.sendControl(proto.MeshMsg{Type: "punch_req", TargetDeviceID: pid})
+		a.requestPunch(pid, true)
 	}
 }
 
@@ -1111,7 +1442,7 @@ func (a *peerApp) maintainLinks(ctx context.Context) {
 	a.meshMu.RUnlock()
 
 	for _, pid := range toPunch {
-		_ = a.sendControl(proto.MeshMsg{Type: "punch_req", TargetDeviceID: pid})
+		a.requestPunch(pid, false)
 	}
 	for _, pid := range toRelay {
 		go func(id string) {
@@ -1121,7 +1452,8 @@ func (a *peerApp) maintainLinks(ctx context.Context) {
 }
 
 func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
-	if a.opts.disableUDP || a.muxConn == nil || msg.PeerDeviceID == "" || msg.Nonce == "" {
+	u := a.getUDP()
+	if a.opts.disableUDP || u == nil || msg.PeerDeviceID == "" || msg.Nonce == "" {
 		return
 	}
 	a.meshMu.RLock()
@@ -1130,12 +1462,12 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 	if pl == nil {
 		return
 	}
-	if pl.getQUIC() != nil {
-		return
+	pl.mu.Lock()
+	peerName := pl.info.Name
+	pl.mu.Unlock()
+	if peerName == "" {
+		peerName = msg.PeerDeviceID
 	}
-
-	punchCh, cleanup := a.registerPunchChan(msg.Nonce)
-	defer cleanup()
 
 	pkt := proto.MakePunchPacket(a.getAccountKey(), msg.Nonce)
 	var raddr *net.UDPAddr
@@ -1145,12 +1477,17 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 
 	isInitiator := msg.InitiatorID == a.cfg.DeviceID
 	if !isInitiator {
+		if pl.getQUIC() != nil && pl.quicAge() < 3*time.Second {
+			return
+		}
+		punchCh, cleanup := a.registerPunchChan(u, msg.Nonce)
+		defer cleanup()
 		// Responder: send punch burst and echo back to any learned real source addr
 		if raddr != nil {
-			log.Printf("[punch] 向 %s (%s) 发送打洞包", pl.info.Name, raddr)
+			log.Printf("[punch] 向 %s (%s) 发送打洞包", peerName, raddr)
 			go func() {
 				for i := 0; i < 24; i++ {
-					_, _ = a.muxConn.WriteUDP(pkt, raddr)
+					_, _ = u.muxConn.WriteUDP(pkt, raddr)
 					time.Sleep(50 * time.Millisecond)
 				}
 			}()
@@ -1169,22 +1506,43 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 					continue
 				}
 				seen[k] = true
-				log.Printf("[punch] 收到 %s 打洞包 <- %s (上报=%s)", pl.info.Name, k, msg.PeerUDPAddr)
+				log.Printf("[punch] 收到 %s 打洞包 <- %s (上报=%s)", peerName, k, msg.PeerUDPAddr)
 				if raddr == nil || k != raddr.String() {
 					go func(dst *net.UDPAddr) {
 						for i := 0; i < 8; i++ {
-							_, _ = a.muxConn.WriteUDP(pkt, dst)
+							_, _ = u.muxConn.WriteUDP(pkt, dst)
 							time.Sleep(35 * time.Millisecond)
 						}
 					}(ev.Addr)
 				}
 			case <-timer.C:
+				if pl.getQUIC() == nil {
+					rf := pl.recordRespPunchFailure()
+					if rf == 3 || (rf > 3 && rf%4 == 0) {
+						go a.maybeRebindUDP(ctx, msg.PeerDeviceID, rf, false)
+					}
+				}
 				return
 			case <-ctx.Done():
 				return
 			}
 		}
 	}
+
+	if qc := pl.getQUIC(); qc != nil {
+		if pl.quicAge() < 3*time.Second {
+			return
+		}
+		if _, err := a.probeQUICOnce(ctx, qc, 600*time.Millisecond); err == nil {
+			return
+		} else if pl.clearQUIC(qc, "peer repunch probe failed") {
+			log.Printf("[p2p] 收到 %s 重打信号且旧直连探活失败 (%v)，清理旧连接并重打洞", peerName, err)
+			a.triggerStatusReport()
+		}
+	}
+
+	punchCh, cleanup := a.registerPunchChan(u, msg.Nonce)
+	defer cleanup()
 
 	// Initiator: serialize punch per peer and race reported UDP + learned real UDP
 	pl.mu.Lock()
@@ -1196,26 +1554,33 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 	pl.mu.Unlock()
 	a.triggerStatusReport()
 
+	rebindFailCount := 0
 	defer func() {
 		pl.mu.Lock()
 		pl.punching = false
 		pl.mu.Unlock()
 		a.triggerStatusReport()
+		if rebindFailCount > 0 {
+			go a.maybeRebindUDP(ctx, msg.PeerDeviceID, rebindFailCount, rebindFailCount == 2)
+		}
 	}()
 
 	if raddr == nil || msg.PeerCert == "" {
-		pl.recordPunchFailure()
+		_, _ = pl.recordPunchFailure()
 		_, _ = a.ensureRelay(ctx, msg.PeerDeviceID)
 		return
 	}
 
 	start := time.Now()
-	log.Printf("[p2p] 开始向 %s (%s) 打洞直连 (超时 %s)", pl.info.Name, raddr, a.opts.punchTimeout)
-	qc, connectedAddr, err := a.dialWithPunch(ctx, pl.info.Name, raddr, msg.Nonce, msg.PeerCert, punchCh)
+	log.Printf("[p2p] 开始向 %s (%s) 打洞直连 (超时 %s)", peerName, raddr, a.opts.punchTimeout)
+	qc, connectedAddr, err := a.dialWithPunch(ctx, u, peerName, raddr, msg.Nonce, msg.PeerCert, punchCh)
 	if err != nil {
-		d := pl.recordPunchFailure()
-		log.Printf("[p2p] 与 %s P2P 打洞超时 (%v)，自动预热 443 WSS 中转 (%s 后后台重试)", pl.info.Name, err, d)
+		d, failCount := pl.recordPunchFailure()
+		log.Printf("[p2p] 与 %s P2P 打洞超时 (%v)，自动预热 443 WSS 中转 (连续失败 %d 次，%s 后后台重试)", peerName, err, failCount, d)
 		_, _ = a.ensureRelay(ctx, msg.PeerDeviceID)
+		if failCount >= 2 && failCount%2 == 0 {
+			rebindFailCount = failCount
+		}
 		return
 	}
 
@@ -1223,12 +1588,12 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 	if rttMs < 1 {
 		rttMs = 1
 	}
-	log.Printf("[p2p] 与 %s P2P 直连建立成功(mTLS已验) -> %s (握手 %dms)", pl.info.Name, connectedAddr, rttMs)
+	log.Printf("[p2p] 与 %s P2P 直连建立成功(mTLS已验) -> %s (握手 %dms)", peerName, connectedAddr, rttMs)
 	pl.setQUIC(qc, rttMs, connectedAddr.String())
-	go a.serveQUICStreams(ctx, msg.PeerDeviceID, qc)
+	go a.serveQUICStreams(a.runCtxOr(ctx), msg.PeerDeviceID, qc)
 }
 
-func (a *peerApp) dialWithPunch(parentCtx context.Context, peerName string, raddr *net.UDPAddr, nonce, peerCert string, punchCh <-chan proto.PunchEvent) (quic.Connection, *net.UDPAddr, error) {
+func (a *peerApp) dialWithPunch(parentCtx context.Context, u *udpStack, peerName string, raddr *net.UDPAddr, nonce, peerCert string, punchCh <-chan proto.PunchEvent) (quic.Connection, *net.UDPAddr, error) {
 	ctx, cancel := context.WithTimeout(parentCtx, a.opts.punchTimeout)
 	defer cancel()
 
@@ -1239,7 +1604,7 @@ func (a *peerApp) dialWithPunch(parentCtx context.Context, peerName string, radd
 			case <-ctx.Done():
 				return
 			default:
-				_, _ = a.muxConn.WriteUDP(pkt, raddr)
+				_, _ = u.muxConn.WriteUDP(pkt, raddr)
 				time.Sleep(50 * time.Millisecond)
 			}
 		}
@@ -1269,11 +1634,7 @@ func (a *peerApp) dialWithPunch(parentCtx context.Context, peerName string, radd
 		go func(target *net.UDPAddr) {
 			defer dialWg.Done()
 			tlsCfg := proto.ClientTLSConfig(a.cert, peerCert)
-			quicCfg := &quic.Config{
-				KeepAlivePeriod: 10 * time.Second,
-				MaxIdleTimeout:  30 * time.Second,
-			}
-			conn, err := a.tr.Dial(ctx, target, tlsCfg, quicCfg)
+			conn, err := u.tr.Dial(ctx, target, tlsCfg, defaultPeerQUICConfig())
 			resCh <- dialResult{conn: conn, addr: target, err: err}
 		}(dst)
 	}
@@ -1303,7 +1664,7 @@ func (a *peerApp) dialWithPunch(parentCtx context.Context, peerName string, radd
 							case <-ctx.Done():
 								return
 							default:
-								_, _ = a.muxConn.WriteUDP(pkt, dst)
+								_, _ = u.muxConn.WriteUDP(pkt, dst)
 								time.Sleep(35 * time.Millisecond)
 							}
 						}
@@ -1460,9 +1821,13 @@ func (a *peerApp) openStreamToPeer(peerID, serviceName string) (io.ReadWriteClos
 	}
 
 	if qc := pl.getQUIC(); qc != nil {
-		st, err := qc.OpenStreamSync(context.Background())
+		sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		st, err := qc.OpenStreamSync(sctx)
+		cancel()
 		if err == nil {
+			_ = st.SetDeadline(time.Now().Add(3 * time.Second))
 			if err := proto.WriteStreamHeader(st, a.getAccountKey(), serviceName); err == nil {
+				_ = st.SetDeadline(time.Time{})
 				return st, "P2P 直连", nil
 			}
 			_ = st.Close()
@@ -1479,15 +1844,19 @@ func (a *peerApp) openStreamToPeer(peerID, serviceName string) (io.ReadWriteClos
 
 	if canPunch && !inBackoff && due {
 		waitCh := pl.waitQUICChan()
-		_ = a.sendControl(proto.MeshMsg{Type: "punch_req", TargetDeviceID: peerID})
+		a.requestPunch(peerID, false)
 		select {
 		case <-waitCh:
 		case <-time.After(a.opts.punchTimeout + 400*time.Millisecond):
 		}
 		if qc := pl.getQUIC(); qc != nil {
-			st, err := qc.OpenStreamSync(context.Background())
+			sctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			st, err := qc.OpenStreamSync(sctx)
+			cancel()
 			if err == nil {
+				_ = st.SetDeadline(time.Now().Add(3 * time.Second))
 				if err := proto.WriteStreamHeader(st, a.getAccountKey(), serviceName); err == nil {
+					_ = st.SetDeadline(time.Time{})
 					return st, "P2P 直连", nil
 				}
 				_ = st.Close()
@@ -1495,7 +1864,7 @@ func (a *peerApp) openStreamToPeer(peerID, serviceName string) (io.ReadWriteClos
 			pl.clearQUIC(qc, "open stream failed")
 		}
 	} else if canPunch && inBackoff && due {
-		_ = a.sendControl(proto.MeshMsg{Type: "punch_req", TargetDeviceID: peerID})
+		a.requestPunch(peerID, false)
 	}
 
 	sess := pl.getRelay()

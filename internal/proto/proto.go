@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -290,9 +291,23 @@ func IsPunchPacket(b []byte, token, nonce string) bool {
 	return hmac.Equal(b, expected)
 }
 
+const (
+	defaultUDPBufferSize = 4 * 1024 * 1024
+	muxPoolBufSize       = 2048
+	muxQUICQueueSize     = 4096
+)
+
+var muxPacketPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, muxPoolBufSize)
+		return &b
+	},
+}
+
 type udpPacket struct {
-	data []byte
-	addr net.Addr
+	data    []byte
+	poolBuf *[]byte
+	addr    net.Addr
 }
 
 type PunchEvent struct {
@@ -315,6 +330,7 @@ type MuxPacketConn struct {
 	quicCh    chan udpPacket
 	closedCh  chan struct{}
 	closeOnce sync.Once
+	dropped   atomic.Uint64
 
 	stunMu       sync.Mutex
 	mu           sync.Mutex
@@ -325,11 +341,13 @@ type MuxPacketConn struct {
 }
 
 func NewMuxPacketConn(conn *net.UDPConn, token string) *MuxPacketConn {
+	_ = conn.SetReadBuffer(defaultUDPBufferSize)
+	_ = conn.SetWriteBuffer(defaultUDPBufferSize)
 	m := &MuxPacketConn{
 		conn:         conn,
 		stunCh:       make(chan udpPacket, 32),
 		punchCh:      make(chan PunchEvent, 64),
-		quicCh:       make(chan udpPacket, 1024),
+		quicCh:       make(chan udpPacket, muxQUICQueueSize),
 		closedCh:     make(chan struct{}),
 		token:        token,
 		punchTags:    make(map[[8]byte]punchEntry),
@@ -353,22 +371,23 @@ func (m *MuxPacketConn) readLoop() {
 				m.Close()
 				return
 			}
-			time.Sleep(5 * time.Millisecond)
+			time.Sleep(1 * time.Millisecond)
 			continue
 		}
-		pkt := make([]byte, n)
-		copy(pkt, buf[:n])
+		raw := buf[:n]
 
-		if isSTUNPacket(pkt) {
+		if isSTUNPacket(raw) {
+			pkt := make([]byte, n)
+			copy(pkt, raw)
 			select {
 			case m.stunCh <- udpPacket{data: pkt, addr: addr}:
 			default:
 			}
 			continue
 		}
-		if len(pkt) == len(PunchMagic)+8 && string(pkt[:4]) == PunchMagic {
+		if len(raw) == len(PunchMagic)+8 && string(raw[:4]) == PunchMagic {
 			var tag [8]byte
-			copy(tag[:], pkt[4:12])
+			copy(tag[:], raw[4:12])
 			now := time.Now()
 			m.mu.Lock()
 			entry, ok := m.punchTags[tag]
@@ -381,9 +400,24 @@ func (m *MuxPacketConn) readLoop() {
 			}
 			continue
 		}
+		var pkt []byte
+		var pooled *[]byte
+		if n <= muxPoolBufSize {
+			bp := muxPacketPool.Get().(*[]byte)
+			pkt = (*bp)[:n]
+			copy(pkt, raw)
+			pooled = bp
+		} else {
+			pkt = make([]byte, n)
+			copy(pkt, raw)
+		}
 		select {
-		case m.quicCh <- udpPacket{data: pkt, addr: addr}:
+		case m.quicCh <- udpPacket{data: pkt, poolBuf: pooled, addr: addr}:
 		default:
+			if pooled != nil {
+				muxPacketPool.Put(pooled)
+			}
+			m.dropped.Add(1)
 		}
 	}
 }
@@ -392,16 +426,36 @@ func (m *MuxPacketConn) SetPunchNonce(nonce string) {
 	m.AddPunchNonce(nonce, 2*time.Minute)
 }
 
+func (m *MuxPacketConn) SetToken(token string) {
+	m.mu.Lock()
+	m.token = token
+	m.mu.Unlock()
+}
+
+func (m *MuxPacketConn) SetReadBuffer(bytes int) error {
+	return m.conn.SetReadBuffer(bytes)
+}
+
+func (m *MuxPacketConn) SetWriteBuffer(bytes int) error {
+	return m.conn.SetWriteBuffer(bytes)
+}
+
+func (m *MuxPacketConn) DroppedQUICPackets() uint64 {
+	return m.dropped.Load()
+}
+
 func (m *MuxPacketConn) AddPunchNonce(nonce string, ttl time.Duration) {
-	if nonce == "" || m.token == "" {
+	m.mu.Lock()
+	tok := m.token
+	if nonce == "" || tok == "" {
+		m.mu.Unlock()
 		return
 	}
 	if ttl <= 0 {
 		ttl = 2 * time.Minute
 	}
-	tag := punchTag(m.token, nonce)
+	tag := punchTag(tok, nonce)
 	now := time.Now()
-	m.mu.Lock()
 	for k, v := range m.punchTags {
 		if now.After(v.expiresAt) {
 			delete(m.punchTags, k)
@@ -412,11 +466,13 @@ func (m *MuxPacketConn) AddPunchNonce(nonce string, ttl time.Duration) {
 }
 
 func (m *MuxPacketConn) RemovePunchNonce(nonce string) {
-	if nonce == "" || m.token == "" {
+	m.mu.Lock()
+	tok := m.token
+	if nonce == "" || tok == "" {
+		m.mu.Unlock()
 		return
 	}
-	tag := punchTag(m.token, nonce)
-	m.mu.Lock()
+	tag := punchTag(tok, nonce)
 	delete(m.punchTags, tag)
 	m.mu.Unlock()
 }
@@ -453,6 +509,9 @@ func (m *MuxPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 				timer.Stop()
 			}
 			n := copy(p, pkt.data)
+			if pkt.poolBuf != nil {
+				muxPacketPool.Put(pkt.poolBuf)
+			}
 			return n, pkt.addr, nil
 		case <-m.closedCh:
 			if timer != nil {
