@@ -71,6 +71,7 @@ type appServer struct {
 	legacy        *legacyRelay
 	upgrader      websocket.Upgrader
 	prefix        string
+	adminURL      string
 	downloadDir   string
 	allowRegister bool
 
@@ -689,11 +690,16 @@ func (s *appServer) handleDeviceCodeCreate(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	p := s.store.CreateDeviceAuthCode(body.Name, body.OS, body.Arch, ip)
-	scheme := "http"
-	if isHTTPS(r) {
-		scheme = "https"
+	var approveURL string
+	if s.adminURL != "" {
+		approveURL = fmt.Sprintf("%s/?approve=%s", strings.TrimRight(s.adminURL, "/"), p.UserCode)
+	} else {
+		scheme := "http"
+		if isHTTPS(r) {
+			scheme = "https"
+		}
+		approveURL = fmt.Sprintf("%s://%s%s/?approve=%s", scheme, r.Host, s.prefix, p.UserCode)
 	}
-	approveURL := fmt.Sprintf("%s://%s%s/?approve=%s", scheme, r.Host, s.prefix, p.UserCode)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"device_code": p.DeviceCode,
 		"user_code":   p.UserCode,
@@ -1376,6 +1382,7 @@ func (s *appServer) handleMeshRelayWS(w http.ResponseWriter, r *http.Request) {
 func main() {
 	listenAddr := flag.String("listen", envOr("LISTEN_ADDR", ":8080"), "HTTP listen address")
 	prefix := flag.String("prefix", envOr("WS_PREFIX", "/_p2p"), "URL path prefix")
+	adminURL := flag.String("admin-url", os.Getenv("ADMIN_URL"), "Optional separate Web UI base URL for device approval links")
 	dataFile := flag.String("data", envOr("DATA_FILE", "/data/state.json"), "Persistent state JSON path")
 	downloadDir := flag.String("downloads", envOr("DOWNLOAD_DIR", "/downloads"), "Client binaries directory")
 	legacyToken := flag.String("token", os.Getenv("P2P_TOKEN"), "Optional legacy v1 auth token")
@@ -1404,6 +1411,7 @@ func main() {
 	}
 
 	srv := newAppServer(st, *prefix, *legacyToken, *downloadDir, *allowReg)
+	srv.adminURL = strings.TrimRight(strings.TrimSpace(*adminURL), "/")
 	log.Printf("meshlink relay listening on %s prefix=%s data=%s downloads=%s allow_register=%v",
 		*listenAddr, srv.prefix, *dataFile, *downloadDir, *allowReg)
 	if err := http.ListenAndServe(*listenAddr, srv.handler()); err != nil {
