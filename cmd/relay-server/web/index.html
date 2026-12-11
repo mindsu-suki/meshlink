@@ -528,7 +528,7 @@ table.matrix tbody th {
 .mx-name { overflow: hidden; text-overflow: ellipsis; }
 .mx-self { color: var(--ink-3); font-size: 11px; font-weight: 400; }
 .mx-cell { position: relative; width: 100%; min-width: 96px; height: 44px; padding: 4px 6px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; border-left: 1px solid var(--line); background: var(--surface); color: var(--ink-2); font-size: 11.5px; line-height: 1.25; text-align: center; }
-.mx-cell.is-mismatch::after { content: ""; position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 50%; background: var(--warn); }
+.mx-cell.is-flagged::after { content: ""; position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 50%; background: var(--warn); }
 .mx-cell:hover { background: var(--subtle); }
 .mx-cell:focus-visible { outline: 2px solid var(--relay); outline-offset: -2px; }
 .mx-cell .mx-kind { font-weight: 600; }
@@ -1272,6 +1272,7 @@ tbody tr.selected { background: var(--relay-tint); }
             <span class="leg"><span class="leg-sw" style="background:var(--p2p-tint);border:1px solid var(--p2p-line);"></span>直连</span>
             <span class="leg"><span class="leg-sw" style="background:var(--relay-tint);border:1px solid var(--relay-line);"></span>443 中转</span>
             <span class="leg"><span class="leg-sw" style="background:var(--surface);border:1px solid var(--line-strong);"></span>待建连</span>
+            <span class="leg"><span class="leg-sw" style="background:var(--warn);border-radius:50%;"></span>状态未确认</span>
           </div>
           <div class="seg-tabs mesh-seg" role="group" aria-label="互联视图">
             <button class="seg-tab" data-mesh-view="matrix" type="button">链路矩阵</button>
@@ -1289,7 +1290,7 @@ tbody tr.selected { background: var(--relay-tint); }
           <div id="meshMatrix"></div>
           <div id="meshTopology" class="hidden">
             <div class="topo-bar">
-              <span>只画中转、待建连和所选设备的链路，点击连线标签查看详情</span>
+              <span>只画中转、待建连、状态未确认和所选设备的链路，点击连线标签查看详情</span>
             </div>
             <div class="topo-canvas">
               <svg id="topoSvg" class="topo-svg" viewBox="0 0 960 300" role="group" aria-label="设备互联拓扑"></svg>
@@ -2000,19 +2001,29 @@ tbody tr.selected { background: var(--relay-tint); }
       .map(r => (Array.isArray(r.lk.rtt_history) ? r.lk.rtt_history.filter(v => v > 0) : []))
       .sort((x, y) => y.length - x.length)[0] || [];
     for (const [k, entry] of reports) {
-      const list = entry.list;
+      // Keep one report per side, the most recently updated one, so a device
+      // that reports the same peer twice cannot stand in for the other side.
+      const latest = new Map();
+      for (const r of entry.list) {
+        const prev = latest.get(r.from);
+        if (!prev || (r.lk.updated_at || 0) >= (prev.lk.updated_at || 0)) latest.set(r.from, r);
+      }
+      const list = Array.from(latest.values());
+      const sides = list.length;
       // A link is confirmed only when both sides see it in the same mode.
       const usable = list.filter(r => isLinkUsable(r.lk.mode));
       const sameMode = usable.length === 2 && usable[0].lk.mode === usable[1].lk.mode;
-      // If either side already relays, traffic reaches the server in at least
-      // one direction, so show the relayed state and flag the disagreement.
+      // A side may not have reported yet, or may still see another mode.
+      // Show what is known and flag it instead of calling the link idle.
       const relayed = usable.filter(r => r.lk.mode === 'relay');
+      const known = usable.length ? (relayed.length ? 'relay' : 'p2p') : '';
+      const flag = sameMode || !known ? '' : (sides < 2 ? 'single' : 'mismatch');
       const pair = {
         key: k,
         a: entry.a,
         b: entry.b,
-        mode: sameMode ? usable[0].lk.mode : (relayed.length ? 'relay' : (list.some(r => r.lk.mode === 'connecting') ? 'connecting' : 'idle')),
-        mismatch: !sameMode && relayed.length > 0,
+        mode: sameMode ? usable[0].lk.mode : (known || (list.some(r => r.lk.mode === 'connecting') ? 'connecting' : 'idle')),
+        flag,
         rtt_ms: 0,
         connected_since: 0,
         remote_udp: '',
@@ -2021,20 +2032,19 @@ tbody tr.selected { background: var(--relay-tint); }
         last_punch: null,
         rtt_history: []
       };
-      if (sameMode) {
-        pair.connected_since = Math.max(usable[0].lk.connected_since || 0, usable[1].lk.connected_since || 0);
+      // When the sides disagree and one relays, the relayed view is the one
+      // that describes the path in use.
+      const basis = sameMode || !relayed.length ? usable : relayed;
+      if (basis.length) {
+        pair.connected_since = Math.max.apply(null, basis.map(r => r.lk.connected_since || 0));
         // The punch is run by the device with the smaller ID, so prefer its
         // view of the remote address: that is the one its candidate log uses.
-        const fromA = usable.find(r => r.from === pair.a);
-        pair.remote_udp = (fromA && fromA.lk.remote_udp) || usable[0].lk.remote_udp || usable[1].lk.remote_udp || '';
-        pair.path_kind = (fromA && fromA.lk.path_kind) || usable[0].lk.path_kind || usable[1].lk.path_kind || '';
-        pair.rtt_ms = avg(usable.map(r => r.lk.rtt_ms).filter(v => v > 0));
+        const fromA = basis.find(r => r.from === pair.a);
+        pair.remote_udp = (fromA && fromA.lk.remote_udp) || basis[0].lk.remote_udp || '';
+        pair.path_kind = (fromA && fromA.lk.path_kind) || basis[0].lk.path_kind || '';
+        pair.rtt_ms = avg(basis.map(r => r.lk.rtt_ms).filter(v => v > 0));
         // Both sides sample the same path; keep the longer series.
-        pair.rtt_history = longest(usable);
-      } else if (relayed.length) {
-        pair.connected_since = Math.max.apply(null, relayed.map(r => r.lk.connected_since || 0));
-        pair.rtt_ms = avg(relayed.map(r => r.lk.rtt_ms).filter(v => v > 0));
-        pair.rtt_history = longest(relayed);
+        pair.rtt_history = longest(basis);
       }
       // The hole punch is always run by the device with the smaller ID, so
       // only its report carries the candidate log.
@@ -2125,7 +2135,7 @@ tbody tr.selected { background: var(--relay-tint); }
         if (seen.has(k)) continue;
         const a = online[i].id < online[j].id ? online[i].id : online[j].id;
         const b = online[i].id < online[j].id ? online[j].id : online[i].id;
-        out.push({ key: k, a, b, mode: 'idle', rtt_ms: 0, connected_since: 0, remote_udp: '', path_kind: '', reports: [], last_punch: null, rtt_history: [] });
+        out.push({ key: k, a, b, mode: 'idle', flag: '', rtt_ms: 0, connected_since: 0, remote_udp: '', path_kind: '', reports: [], last_punch: null, rtt_history: [] });
       }
     }
     return out;
@@ -2177,10 +2187,12 @@ tbody tr.selected { background: var(--relay-tint); }
       const direct = pairs.filter(p => p.mode === 'p2p').length;
       const relay = pairs.filter(p => p.mode === 'relay').length;
       const pending = Math.max(possible - direct - relay, 0);
+      const flagged = pairs.filter(p => p.flag).length;
       let hint;
       if (state.devices.length < 2) hint = '至少绑定 2 台设备后，这里会显示它们之间的链路。';
       else if (online.length < 2) hint = '在线设备不足 2 台，暂无链路。';
-      else hint = '在线设备之间共 ' + possible + ' 对链路：' + direct + ' 条直连，' + relay + ' 条中转，' + pending + ' 条待建连。点击任一格查看诊断。';
+      else hint = '在线设备之间共 ' + possible + ' 对链路：' + direct + ' 条直连，' + relay + ' 条中转，' + pending + ' 条待建连'
+        + (flagged ? '，其中 ' + flagged + ' 条状态未确认' : '') + '。点击任一格查看诊断。';
       $('meshHint').textContent = hint;
       renderMatrix(pairs);
     } else {
@@ -2215,9 +2227,9 @@ tbody tr.selected { background: var(--relay-tint); }
         const pair = pairMap.get(key);
         const s = cellSummary(pair);
         const active = state.selectedPairKey === key ? ' is-active' : '';
-        const mismatch = pair && pair.mismatch ? ' is-mismatch' : '';
-        const label = row.name + ' 与 ' + col.name + '：' + s.kind + (s.rtt ? '，' + s.rtt : '') + (pair && pair.mismatch ? '，两端上报的状态不一致' : '');
-        html += '<td><button type="button" class="mx-cell ' + s.cls + active + mismatch + '" data-pair="' + esc(key) + '" aria-pressed="' + (state.selectedPairKey === key ? 'true' : 'false') + '" aria-label="' + esc(label) + '">'
+        const flag = pair && pair.flag ? ' is-flagged' : '';
+        const label = row.name + ' 与 ' + col.name + '：' + s.kind + (s.rtt ? '，' + s.rtt : '') + (pair && pair.flag ? '，' + flagLabel(pair.flag) : '');
+        html += '<td><button type="button" class="mx-cell ' + s.cls + active + flag + '" data-pair="' + esc(key) + '" aria-pressed="' + (state.selectedPairKey === key ? 'true' : 'false') + '" aria-label="' + esc(label) + '">'
           + '<span class="mx-kind">' + esc(s.kind) + '</span>'
           + (s.rtt ? '<span class="mx-rtt">' + esc(s.rtt) + '</span>' : '')
           + '</button></td>';
@@ -2284,8 +2296,12 @@ tbody tr.selected { background: var(--relay-tint); }
     return '未建连';
   }
 
-  // mismatchText says what each side reports when the two sides disagree.
-  function mismatchText(pair, devMap) {
+  function flagLabel(flag) {
+    return flag === 'single' ? '仅一端上报' : '两端状态不一致';
+  }
+
+  // flagText says what each side reports when the reports do not agree.
+  function flagText(pair, devMap) {
     const seen = new Set();
     const parts = [];
     for (const r of pair.reports) {
@@ -2294,7 +2310,14 @@ tbody tr.selected { background: var(--relay-tint); }
       const d = devMap.get(r.from);
       parts.push('「' + (d ? d.name : r.from) + '」看到的状态是「' + reportModeLabel(r.lk.mode) + '」');
     }
-    return parts.join('，') + '。状态还在切换中，链路稳定后会一致；此时流量至少有一个方向经过服务器。';
+    if (pair.flag === 'single') {
+      return parts.join('，') + '。另一端还没有上报这条链路，对端可能刚上线，或是不上报链路状态的旧版客户端。';
+    }
+    // Only a relayed side proves that traffic passes through the server.
+    const tail = pair.mode === 'relay'
+      ? '此时流量至少有一个方向经过服务器。'
+      : '在两端一致之前，这条链路可能随时切换。';
+    return parts.join('，') + '。状态还在切换中，链路稳定后会一致；' + tail;
   }
 
   function rttStripHtml(pair) {
@@ -2367,13 +2390,13 @@ tbody tr.selected { background: var(--relay-tint); }
         + '<button class="btn btn-danger-solid btn-sm" id="pathRepunch" type="button">确认重新打洞</button>'
       : '<button class="btn btn-sm" id="pathRepunch" type="button">重新打洞</button>';
 
-    const mismatchNote = pair.mismatch
-      ? '<div class="path-note">' + esc(mismatchText(pair, devMap)) + '</div>'
+    const flagNote = pair.flag
+      ? '<div class="path-note">' + esc(flagText(pair, devMap)) + '</div>'
       : '';
     const focusedId = document.activeElement && panel.contains(document.activeElement) ? document.activeElement.id : '';
     panel.innerHTML = ''
       + '<div class="path-head"><div class="path-title"><span>' + esc(a.name) + '</span><span class="arrow">→</span><span>' + esc(b.name) + '</span>' + pairModeTag(pair)
-      + (pair.mismatch ? '<span class="tag tag-warn">两端状态不一致</span>' : '') + '</div>'
+      + (pair.flag ? '<span class="tag tag-warn">' + esc(flagLabel(pair.flag)) + '</span>' : '') + '</div>'
       + '<button class="btn btn-ghost btn-sm" id="pathClose" type="button">关闭</button></div>'
       + '<div class="path-body">'
       + '<div class="path-block"><h4>现在走哪条路</h4>'
@@ -2385,8 +2408,8 @@ tbody tr.selected { background: var(--relay-tint); }
       + '<dt>' + esc(a.name) + ' 的 NAT</dt><dd>' + (a.online ? natTag(a.nat_type) : '<span class="tag">离线</span>') + '</dd>'
       + '<dt>' + esc(b.name) + ' 的 NAT</dt><dd>' + (b.online ? natTag(b.nat_type) : '<span class="tag">离线</span>') + '</dd>'
       + '</dl>'
-      + '<div class="path-note">' + esc(pathExplanation(pair)) + '</div>'
-      + mismatchNote
+      + '<div class="path-note">' + esc((pair.flag ? '按已上报的状态：' : '') + pathExplanation(pair)) + '</div>'
+      + flagNote
       + hints.map(h => '<div class="path-note">' + esc(h) + '</div>').join('')
       + '</div>'
       + '<div class="path-block"><h4>上次打洞尝试</h4>' + attemptsHtml + rttStripHtml(pair) + '</div>'
@@ -2514,7 +2537,7 @@ tbody tr.selected { background: var(--relay-tint); }
     // Focus: show what needs attention and what the user asked for, and fold
     // the rest. The matrix is where the full picture lives.
     const focus = state.selectedPairKey;
-    const picked = pairs.filter(p => p.mode !== 'p2p' || p.key === focus
+    const picked = pairs.filter(p => p.mode !== 'p2p' || p.flag || p.key === focus
       || (state.selectedDevId && (p.a === state.selectedDevId || p.b === state.selectedDevId)));
 
     // Keep nodes legible: grow the drawing (and scroll) instead of squeezing.
