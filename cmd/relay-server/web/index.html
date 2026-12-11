@@ -445,15 +445,18 @@ button { background: none; border: none; cursor: pointer; }
 .leg-sw { width: 14px; height: 2px; border-radius: 1px; }
 .topo-canvas {
   width: 100%;
-  height: 268px;
+  min-height: 120px;
+  overflow-x: auto;
+  overflow-y: hidden;
   background-image: radial-gradient(var(--dot-grid) 1px, transparent 1px);
   background-size: 18px 18px;
   position: relative;
 }
-.topo-svg { width: 100%; height: 100%; display: block; }
-.svg-node { cursor: pointer; }
+.topo-svg { display: block; }
+.svg-node { cursor: pointer; outline: none; }
 .svg-node rect.pill { transition: stroke 0.15s ease, fill 0.15s ease; }
 .svg-node:hover rect.pill { stroke: var(--ink); }
+.svg-node:focus-visible rect.pill { stroke: var(--relay); stroke-width: 2; }
 .svg-node.selected rect.pill { stroke: var(--relay); stroke-width: 2; }
 
 /* Tables */
@@ -1141,7 +1144,7 @@ tbody tr.selected { background: var(--relay-tint); }
           </div>
         </div>
         <div class="topo-canvas">
-          <svg id="topoSvg" class="topo-svg" viewBox="0 0 960 268" preserveAspectRatio="xMidYMid meet"></svg>
+          <svg id="topoSvg" class="topo-svg" viewBox="0 0 960 300" role="group" aria-label="设备互联拓扑"></svg>
         </div>
       </section>
 
@@ -1674,6 +1677,7 @@ tbody tr.selected { background: var(--relay-tint); }
     if (v === 'account' && state.user && state.user.is_admin) loadAdminUsers();
     if (v === 'rules') syncRuleSelectors();
     if (v === 'speed') { syncSpeedSelectors(); renderSpeedChart(); }
+    if (v === 'network') renderTopology(buildPairs());
   }
 
   document.querySelectorAll('.nav-item').forEach(btn => {
@@ -1855,120 +1859,203 @@ tbody tr.selected { background: var(--relay-tint); }
     if (state.selectedDevId) renderDrawer();
   }
 
+  function fitNodeLabel(text, maxUnits) {
+    const value = String(text ?? '');
+    let units = 0;
+    let out = '';
+    for (const ch of value) {
+      const width = ch.codePointAt(0) > 0x2e7f ? 1 : 0.56;
+      if (units + width > maxUnits) return out + '…';
+      units += width;
+      out += ch;
+    }
+    return out;
+  }
+
+  // Links whose horizontal spans do not overlap share a lane, so a full mesh
+  // stays readable instead of collapsing into one hub-sized pile.
+  function packEdgeLanes(edges, devPos) {
+    const labelHalfWidth = 52;
+    const items = [];
+    edges.forEach((lk, index) => {
+      const p1 = devPos.get(lk.a), p2 = devPos.get(lk.b);
+      if (!p1 || !p2) return;
+      items.push({
+        lk,
+        index,
+        // Reserve the label box as well as the curve, including links that
+        // meet at one node and would otherwise put two labels side by side.
+        left: Math.min(p1.x, p2.x) - labelHalfWidth,
+        right: Math.max(p1.x, p2.x) + labelHalfWidth,
+        lane: 0
+      });
+    });
+    items.sort((a, b) => a.left - b.left || a.right - b.right || a.index - b.index);
+    const laneEnds = [];
+    for (const item of items) {
+      let lane = laneEnds.findIndex(end => end <= item.left + 0.5);
+      if (lane < 0) {
+        lane = laneEnds.length;
+        laneEnds.push(item.right);
+      } else {
+        laneEnds[lane] = item.right;
+      }
+      item.lane = lane;
+    }
+    return { items, count: laneEnds.length };
+  }
+
+  // Cubic whose midpoint sits exactly on apexY, so labels can be pinned to lanes.
+  function edgeCurve(x1, x2, anchorY, apexY) {
+    const controlY = (apexY - 0.25 * anchorY) / 0.75;
+    return `M ${x1} ${anchorY} C ${x1} ${controlY} ${x2} ${controlY} ${x2} ${anchorY}`;
+  }
+
+  function linkLabelMarkup(lk, kind, x, y) {
+    const palette = kind === 'p2p'
+      ? { ink: 'var(--p2p)', tint: 'var(--p2p-tint)', line: 'var(--p2p-line)' }
+      : kind === 'relay'
+        ? { ink: 'var(--relay)', tint: 'var(--relay-tint)', line: 'var(--relay-line)' }
+        : { ink: 'var(--ink-3)', tint: 'var(--surface)', line: 'var(--line-strong)' };
+    const title = kind === 'p2p'
+      ? (lk.rtt_ms > 0 ? 'P2P ' + lk.rtt_ms + ' ms' : 'P2P 直连')
+      : kind === 'relay'
+        ? (lk.rtt_ms > 0 ? '中转 ' + lk.rtt_ms + ' ms' : '443 中转')
+        : (lk.mode === 'connecting' ? '连接中' : '待建连');
+    const since = kind === 'pending' ? 0 : (lk.connected_since || 0);
+    const open = `<g data-link-label="1" transform="translate(${x},${y})">`;
+    if (since > 0) {
+      return open + `
+        <rect x="-52" y="-15" width="104" height="30" rx="7" fill="${palette.tint}" stroke="${palette.line}" stroke-width="1"/>
+        <text x="0" y="-2" text-anchor="middle" fill="${palette.ink}" font-size="10.5" font-weight="600" style="font-variant-numeric:tabular-nums;">${esc(title)}</text>
+        <text x="0" y="10" text-anchor="middle" fill="${palette.ink}" font-size="9" opacity="0.88" style="font-variant-numeric:tabular-nums;" data-since="${since}" data-since-prefix="已稳连 ">已稳连 ${esc(fmtDuration(since))}</text>
+      </g>`;
+    }
+    return open + `
+      <rect x="-40" y="-11" width="80" height="22" rx="6" fill="${palette.tint}" stroke="${palette.line}" stroke-width="1"/>
+      <text x="0" y="4" text-anchor="middle" fill="${palette.ink}" font-size="10.5" font-weight="600" style="font-variant-numeric:tabular-nums;">${esc(title)}</text>
+    </g>`;
+  }
+
   function renderTopology(pairs) {
     const svg = $('topoSvg');
-    const W = 960, H = 268, cx = W / 2, cy = H / 2;
-    const slots = state.maxDevices;
-    // Arrange 5 slots symmetrically around the central relay node
-    const coords = [
-      { x: 170, y: 66 },
-      { x: 790, y: 66 },
-      { x: 170, y: 202 },
-      { x: 790, y: 202 },
-      { x: 480, y: 224 }
-    ];
+    const canvas = svg.parentElement;
+    const slots = Math.max(state.maxDevices || 0, state.devices.length, 1);
+    const margin = 36, nodeW = 164, nodeH = 48, nodePitch = nodeW + 16;
+    const laneGap = 36, labelHalf = 15, labelGap = 22;
+
+    // Keep nodes legible: grow the drawing (and scroll) instead of squeezing.
+    const minW = margin * 2 + nodeW + (slots - 1) * nodePitch;
+    const W = Math.max(Math.round(canvas.clientWidth) || 0, minW);
+    const step = slots > 1 ? (W - margin * 2 - nodeW) / (slots - 1) : 0;
+    const firstX = slots > 1 ? margin + nodeW / 2 : W / 2;
+    const coords = [];
+    for (let i = 0; i < slots; i++) coords.push({ x: firstX + i * step, y: 0 });
     const devPos = new Map();
     state.devices.forEach((d, i) => { if (i < slots) devPos.set(d.id, coords[i]); });
 
+    // Relay links run above the device row, everything else runs below it.
+    const relayPack = packEdgeLanes(pairs.filter(p => p.mode === 'relay'), devPos);
+    const belowPack = packEdgeLanes(pairs.filter(p => p.mode !== 'relay'), devPos);
+
+    const hubTop = 18, hubH = 36, hubBottom = hubTop + hubH;
+    const relayFarY = hubBottom + 20 + labelHalf;
+    const relayNearY = relayFarY + Math.max(relayPack.count - 1, 0) * laneGap;
+    const nodeTop = relayPack.count ? relayNearY + labelHalf + labelGap : hubBottom + 26;
+    const nodeY = nodeTop + nodeH / 2;
+    const nodeBottom = nodeTop + nodeH;
+    const belowNearY = nodeBottom + labelGap + labelHalf;
+    const belowFarY = belowNearY + Math.max(belowPack.count - 1, 0) * laneGap;
+    const H = belowPack.count ? belowFarY + labelHalf + labelGap : nodeBottom + 24;
+    coords.forEach(c => { c.y = nodeY; });
+
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    svg.setAttribute('width', W);
+    svg.setAttribute('height', H);
+    svg.style.width = W + 'px';
+    svg.style.height = H + 'px';
+
     const hubHost = window.location.host || 'relay';
-    const hubLabel = hubHost.length > 20 ? hubHost.slice(0, 19) + '…' : hubHost;
+    const hubLabel = hubHost.length > 28 ? hubHost.slice(0, 27) + '…' : hubHost;
+    const animate = !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
     let out = '';
+    const labels = [];
 
-    // Faint structural lines from devices to hub
-    for (const d of state.devices) {
-      const p = devPos.get(d.id);
-      if (!p) continue;
-      out += `<line x1="${p.x}" y1="${p.y}" x2="${cx}" y2="${cy}" stroke="var(--line)" stroke-width="1.2" stroke-dasharray="3 4" opacity="${d.online ? 0.9 : 0.4}"/>`;
-    }
-
-    // Active peer links
-    pairs.forEach((lk, idx) => {
-      const p1 = devPos.get(lk.a), p2 = devPos.get(lk.b);
-      if (!p1 || !p2) return;
-      const pid = 'edge_' + idx;
-      if (lk.mode === 'p2p') {
-        const mx = (p1.x + p2.x) / 2;
-        const my = (p1.y + p2.y) / 2;
-        const dx = cx - mx, dy = cy - my;
-        const qx = mx - dx * 0.24, qy = my - dy * 0.24;
-        const dPath = `M ${p1.x} ${p1.y} Q ${qx} ${qy} ${p2.x} ${p2.y}`;
-        out += `<path id="${pid}" d="${dPath}" fill="none" stroke="var(--p2p)" stroke-width="2"/>`;
-        out += `<circle r="3.2" fill="var(--p2p)"><animateMotion dur="2.2s" repeatCount="indefinite" path="${dPath}"/></circle>`;
-        const lx = 0.25 * p1.x + 0.5 * qx + 0.25 * p2.x;
-        const ly = 0.25 * p1.y + 0.5 * qy + 0.25 * p2.y;
-        const lbl = lk.rtt_ms > 0 ? ('P2P ' + lk.rtt_ms + ' ms') : 'P2P 直连';
-        if (lk.connected_since > 0) {
-          out += `<g transform="translate(${lx},${ly})">
-            <rect x="-52" y="-17" width="104" height="34" rx="7" fill="var(--p2p-tint)" stroke="var(--p2p-line)" stroke-width="1"/>
-            <text x="0" y="-2" text-anchor="middle" fill="var(--p2p)" font-size="11" font-weight="600" style="font-variant-numeric:tabular-nums;">${lbl}</text>
-            <text x="0" y="12" text-anchor="middle" fill="var(--p2p)" font-size="9.5" opacity="0.88" style="font-variant-numeric:tabular-nums;" data-since="${lk.connected_since}" data-since-prefix="已稳连 ">已稳连 ${esc(fmtDuration(lk.connected_since))}</text>
-          </g>`;
-        } else {
-          out += `<g transform="translate(${lx},${ly})">
-            <rect x="-38" y="-11" width="76" height="22" rx="6" fill="var(--p2p-tint)" stroke="var(--p2p-line)" stroke-width="1"/>
-            <text x="0" y="4" text-anchor="middle" fill="var(--p2p)" font-size="11" font-weight="600" style="font-variant-numeric:tabular-nums;">${lbl}</text>
-          </g>`;
-        }
-      } else if (lk.mode === 'relay') {
-        const dPath = `M ${p1.x} ${p1.y} Q ${cx} ${cy} ${p2.x} ${p2.y}`;
-        out += `<path d="${dPath}" fill="none" stroke="var(--relay)" stroke-width="1.8" stroke-dasharray="5 5"/>`;
-        out += `<circle r="2.8" fill="var(--relay)"><animateMotion dur="3s" repeatCount="indefinite" path="${dPath}"/></circle>`;
-        const lx = 0.25 * p1.x + 0.5 * cx + 0.25 * p2.x;
-        const ly = lk.connected_since > 0 ? (0.32 * p1.y + 0.36 * cy + 0.32 * p2.y) : (0.25 * p1.y + 0.5 * cy + 0.25 * p2.y);
-        const rlbl = lk.rtt_ms > 0 ? ('中转 ' + lk.rtt_ms + ' ms') : '443 中转';
-        if (lk.connected_since > 0) {
-          out += `<g transform="translate(${lx},${ly})">
-            <rect x="-52" y="-17" width="104" height="34" rx="7" fill="var(--relay-tint)" stroke="var(--relay-line)" stroke-width="1"/>
-            <text x="0" y="-2" text-anchor="middle" fill="var(--relay)" font-size="10.5" font-weight="600" style="font-variant-numeric:tabular-nums;">${rlbl}</text>
-            <text x="0" y="12" text-anchor="middle" fill="var(--relay)" font-size="9.5" opacity="0.88" style="font-variant-numeric:tabular-nums;" data-since="${lk.connected_since}" data-since-prefix="已稳连 ">已稳连 ${esc(fmtDuration(lk.connected_since))}</text>
-          </g>`;
-        } else {
-          out += `<g transform="translate(${lx},${ly})">
-            <rect x="-38" y="-10" width="76" height="20" rx="6" fill="var(--relay-tint)" stroke="var(--relay-line)" stroke-width="1"/>
-            <text x="0" y="3.5" text-anchor="middle" fill="var(--relay)" font-size="10.5" font-weight="600" style="font-variant-numeric:tabular-nums;">${rlbl}</text>
-          </g>`;
-        }
-      }
-    });
-
-    // Central 443 Relay Hub
-    out += `<g transform="translate(${cx},${cy})">
-      <rect x="-58" y="-22" width="116" height="44" rx="10" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1.2"/>
-      <text x="0" y="-3" text-anchor="middle" fill="var(--ink)" font-size="11.5" font-weight="600">中转与信令</text>
-      <text x="0" y="13" text-anchor="middle" fill="var(--ink-3)" font-size="10.5" font-family="var(--mono)">${esc(hubLabel)}</text>
+    // Relay & signaling rail, kept out of the mesh so it never hides links.
+    out += `<g data-hub="1">
+      <rect x="${margin}" y="${hubTop}" width="${W - margin * 2}" height="${hubH}" rx="10" fill="var(--surface)" stroke="var(--line-strong)" stroke-width="1.2"/>
+      <circle cx="${margin + 18}" cy="${hubTop + hubH / 2}" r="4" fill="var(--relay)"/>
+      <text x="${margin + 32}" y="${hubTop + hubH / 2 + 4}" font-size="12"><tspan fill="var(--ink)" font-weight="600">中转与信令</tspan><tspan dx="12" fill="var(--ink-3)" font-size="11" font-family="var(--mono)">${esc(hubLabel)}</tspan></text>
     </g>`;
+
+    const drawEdge = (item, kind, anchorY, apexY) => {
+      const p1 = devPos.get(item.lk.a), p2 = devPos.get(item.lk.b);
+      const dPath = edgeCurve(p1.x, p2.x, anchorY, apexY);
+      if (kind === 'p2p') {
+        out += `<path d="${dPath}" fill="none" stroke="var(--p2p)" stroke-width="2"/>`;
+        if (animate) out += `<circle r="3.2" fill="var(--p2p)"><animateMotion dur="2.2s" repeatCount="indefinite" path="${dPath}"/></circle>`;
+      } else if (kind === 'relay') {
+        out += `<path d="${dPath}" fill="none" stroke="var(--relay)" stroke-width="1.8" stroke-dasharray="5 5"/>`;
+        if (animate) out += `<circle r="2.8" fill="var(--relay)"><animateMotion dur="3s" repeatCount="indefinite" path="${dPath}"/></circle>`;
+      } else {
+        out += `<path d="${dPath}" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="2 5"/>`;
+      }
+      labels.push(linkLabelMarkup(item.lk, kind, (p1.x + p2.x) / 2, apexY));
+    };
+
+    for (const item of relayPack.items) drawEdge(item, 'relay', nodeTop, relayNearY - item.lane * laneGap);
+    for (const item of belowPack.items) {
+      const kind = item.lk.mode === 'p2p' ? 'p2p' : 'pending';
+      drawEdge(item, kind, nodeBottom, belowNearY + item.lane * laneGap);
+    }
+    // Labels go last so no line is ever drawn across one.
+    out += labels.join('');
 
     // Device pills & empty slots
     for (let i = 0; i < slots; i++) {
       const p = coords[i];
       const d = state.devices[i];
       if (!d) {
-        out += `<g class="svg-node" data-go-dl="1" transform="translate(${p.x},${p.y})">
-          <rect class="pill" x="-64" y="-20" width="128" height="40" rx="10" fill="var(--surface)" stroke="var(--line-strong)" stroke-dasharray="4 4" stroke-width="1"/>
+        out += `<g class="svg-node" data-go-dl="1" tabindex="0" role="button" aria-label="接入新设备" transform="translate(${p.x},${p.y})">
+          <rect class="pill" x="${-nodeW / 2}" y="${-nodeH / 2}" width="${nodeW}" height="${nodeH}" rx="10" fill="var(--surface)" stroke="var(--line-strong)" stroke-dasharray="4 4" stroke-width="1"/>
           <text x="0" y="4" text-anchor="middle" fill="var(--ink-3)" font-size="12">+ 接入设备</text>
         </g>`;
         continue;
       }
       const sel = state.selectedDevId === d.id ? ' selected' : '';
-      const shortName = d.name.length > 13 ? d.name.slice(0, 12) + '…' : d.name;
+      const shortName = fitNodeLabel(d.name, 10);
       const osTag = (d.os || 'peer') + '/' + (d.arch || 'amd64');
-      out += `<g class="svg-node${sel}" data-node-id="${esc(d.id)}" transform="translate(${p.x},${p.y})">
-        <rect class="pill" x="-78" y="-24" width="156" height="48" rx="10" fill="var(--surface)" stroke="${d.online ? 'var(--line-strong)' : 'var(--line)'}" stroke-width="1.3"/>
-        <circle cx="-62" cy="-6" r="4" fill="${d.online ? 'var(--p2p)' : 'var(--ink-3)'}" opacity="${d.online ? 1 : 0.45}"/>
-        <text x="-50" y="-2" fill="var(--ink)" font-size="12.5" font-weight="600">${esc(shortName)}</text>
-        <text x="-50" y="14" fill="var(--ink-3)" font-size="10.5" font-family="var(--mono)">${esc(osTag)}</text>
+      out += `<g class="svg-node${sel}" data-node-id="${esc(d.id)}" tabindex="0" role="button" aria-label="查看 ${esc(d.name)} 的端口与详情" transform="translate(${p.x},${p.y})">
+        <rect class="pill" x="${-nodeW / 2}" y="${-nodeH / 2}" width="${nodeW}" height="${nodeH}" rx="10" fill="var(--surface)" stroke="${d.online ? 'var(--line-strong)' : 'var(--line)'}" stroke-width="1.3"/>
+        <circle cx="${-nodeW / 2 + 16}" cy="-6" r="4" fill="${d.online ? 'var(--p2p)' : 'var(--ink-3)'}" opacity="${d.online ? 1 : 0.45}"/>
+        <text x="${-nodeW / 2 + 28}" y="-2" fill="var(--ink)" font-size="12.5" font-weight="600">${esc(shortName)}</text>
+        <text x="${-nodeW / 2 + 28}" y="14" fill="var(--ink-3)" font-size="10.5" font-family="var(--mono)">${esc(osTag)}</text>
       </g>`;
     }
 
     svg.innerHTML = out;
+    const activate = (el, fn) => {
+      el.addEventListener('click', fn);
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fn(); }
+      });
+    };
     svg.querySelectorAll('[data-node-id]').forEach(el => {
-      el.addEventListener('click', () => openDrawer(el.getAttribute('data-node-id')));
+      activate(el, () => openDrawer(el.getAttribute('data-node-id')));
     });
     svg.querySelectorAll('[data-go-dl]').forEach(el => {
-      el.addEventListener('click', () => switchView('downloads'));
+      activate(el, () => switchView('downloads'));
     });
   }
+
+  let topoResizeTimer = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(topoResizeTimer);
+    topoResizeTimer = setTimeout(() => {
+      if (state.user) renderTopology(buildPairs());
+    }, 120);
+  });
 
   function renderDevicesTable() {
     const tbody = $('devicesTableBody');
