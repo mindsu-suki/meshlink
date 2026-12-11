@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mindsu-suki/meshlink/internal/proto"
 	"github.com/mindsu-suki/meshlink/internal/store"
@@ -398,6 +400,40 @@ func TestEndToEndUnifiedPeerP2PAndRelayFallback(t *testing.T) {
 		t.Fatalf("expected P2P link between A and B, got %s", string(b))
 	}
 
+	// The side that ran the hole punch logs what happened to every candidate.
+	appB.meshMu.RLock()
+	stBA := appB.peers[devA.ID].statusSnapshot()
+	appB.meshMu.RUnlock()
+	puncher := stAB
+	if len(puncher.Attempts) == 0 {
+		puncher = stBA
+	}
+	if len(puncher.Attempts) == 0 {
+		t.Fatalf("expected the punching side to report candidate attempts: A=%+v B=%+v", stAB, stBA)
+	}
+	if puncher.AttemptsAt <= 0 {
+		t.Fatalf("expected a punch timestamp, got %d", puncher.AttemptsAt)
+	}
+	var winners, inUse int
+	for _, at := range puncher.Attempts {
+		if at.Kind == "" || at.Result == "" {
+			t.Fatalf("incomplete attempt record: %+v", at)
+		}
+		if at.Result != "ok" {
+			continue
+		}
+		winners++
+		if at.Addr != puncher.RemoteUDP {
+			// More than one candidate can finish its handshake before the
+			// race is cancelled; only one of them carries the traffic.
+			continue
+		}
+		inUse++
+	}
+	if winners == 0 || inUse == 0 {
+		t.Fatalf("expected the connected address %q among the winning candidates, got %+v", puncher.RemoteUDP, puncher.Attempts)
+	}
+
 	// Peer C joins with UDP disabled -> MUST automatically fall back to 443 WSS relay
 	appC, err := newPeerApp(&PeerConfig{
 		Server:      ts.URL,
@@ -680,5 +716,113 @@ func TestUDPRebindRotatesPortAndAutoTriggersOnFailures(t *testing.T) {
 	got, err := io.ReadAll(stream)
 	if err != nil || string(got) != "ECHO-REBIND:ping" {
 		t.Fatalf("post-rebind echo mismatch: data=%q err=%v", string(got), err)
+	}
+}
+
+func TestPunchAttemptHelpers(t *testing.T) {
+	kinds := map[string]string{"host": "host", "srflx": "srflx", "learned": "learned", "": "other", "prflx": "other"}
+	for in, want := range kinds {
+		if got := punchAttemptKind(in); got != want {
+			t.Errorf("punchAttemptKind(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := punchAttemptNetwork(&net.UDPAddr{IP: net.ParseIP("203.0.113.10"), Port: 1}); got != "udp4" {
+		t.Errorf("IPv4 address classified as %q", got)
+	}
+	if got := punchAttemptNetwork(&net.UDPAddr{IP: net.ParseIP("2001:db8::10"), Port: 1}); got != "udp6" {
+		t.Errorf("IPv6 address classified as %q", got)
+	}
+	if got := punchAttemptNetwork(nil); got != "udp4" {
+		t.Errorf("nil address classified as %q", got)
+	}
+
+	if got := truncateAttemptError(nil); got != "" {
+		t.Errorf("nil error should yield empty text, got %q", got)
+	}
+	long := truncateAttemptError(errors.New(strings.Repeat("错", 400)))
+	if n := utf8.RuneCountInString(long); n != 120 {
+		t.Errorf("error should be cut to 120 characters, got %d", n)
+	}
+	if !utf8.ValidString(long) {
+		t.Error("truncated error is not valid UTF-8")
+	}
+	if got := truncateAttemptError(errors.New("timeout")); got != "timeout" {
+		t.Errorf("short error should be kept as is, got %q", got)
+	}
+}
+
+func TestPeerLinkRTTHistoryResetsOnModeSwitch(t *testing.T) {
+	pl := newPeerLink(proto.PeerInfo{ID: "peer-1"})
+	snapshot := func() ([]int, string) {
+		t.Helper()
+		pl.mu.Lock()
+		defer pl.mu.Unlock()
+		return append([]int(nil), pl.rttHistory...), pl.rttHistoryFor
+	}
+
+	for i := 1; i <= maxRTTHistory+3; i++ {
+		pl.setLiveRTT("p2p", i)
+	}
+	hist, forMode := snapshot()
+	if forMode != "p2p" {
+		t.Fatalf("history should belong to p2p, got %q", forMode)
+	}
+	if len(hist) != maxRTTHistory {
+		t.Fatalf("history should hold %d samples, got %d", maxRTTHistory, len(hist))
+	}
+	if hist[0] != 4 || hist[len(hist)-1] != maxRTTHistory+3 {
+		t.Fatalf("expected the newest samples to be kept, got %v", hist)
+	}
+
+	// Direct and relayed samples describe different paths and must not mix.
+	pl.setLiveRTT("relay", 50)
+	if hist, forMode = snapshot(); forMode != "relay" || len(hist) != 1 || hist[0] != 50 {
+		t.Fatalf("switching mode should restart the history, got %v (%q)", hist, forMode)
+	}
+
+	pl.mu.Lock()
+	pl.resetRTTHistoryLocked("relay")
+	pl.mu.Unlock()
+	pl.setLiveRTT("relay", 60)
+	if hist, _ = snapshot(); len(hist) != 1 || hist[0] != 60 {
+		t.Fatalf("a new link should start a fresh history, got %v", hist)
+	}
+
+	pl.setLiveRTT("relay", 0)
+	if hist, _ = snapshot(); hist[len(hist)-1] != 1 {
+		t.Fatalf("a zero sample should be clamped to 1 ms, got %v", hist)
+	}
+}
+
+func TestPeerLinkRecordPunchAttemptsCopies(t *testing.T) {
+	pl := newPeerLink(proto.PeerInfo{ID: "peer-1"})
+	in := []proto.PathAttempt{{Kind: "host", Network: "udp4", Addr: "192.168.1.20:41001", Result: "ok"}}
+	pl.recordPunchAttempts(in)
+	in[0].Result = "failed"
+
+	pl.mu.Lock()
+	stored := append([]proto.PathAttempt(nil), pl.attempts...)
+	at := pl.attemptsAt
+	pl.mu.Unlock()
+	if len(stored) != 1 || stored[0].Result != "ok" {
+		t.Fatalf("stored attempts should not alias the caller's slice: %+v", stored)
+	}
+	if at.IsZero() {
+		t.Fatal("expected a punch timestamp")
+	}
+
+	// With no connection the link is idle: the punch records stay visible so
+	// the console can explain why it is not connected, but RTT samples that
+	// belong to another mode are not reported.
+	pl.setLiveRTT("relay", 40)
+	snap := pl.statusSnapshot()
+	if snap.Mode != "idle" {
+		t.Fatalf("expected idle link, got %q", snap.Mode)
+	}
+	if len(snap.Attempts) != 1 || snap.AttemptsAt != at.Unix() {
+		t.Fatalf("idle link should keep its punch records: %+v", snap)
+	}
+	if len(snap.RTTHistory) != 0 {
+		t.Fatalf("samples from another mode should not be reported: %v", snap.RTTHistory)
 	}
 }

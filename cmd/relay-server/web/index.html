@@ -440,7 +440,6 @@ button { background: none; border: none; cursor: pointer; }
   gap: 10px;
   flex-wrap: wrap;
 }
-.topo-legend { display: flex; align-items: center; gap: 14px; font-size: 12px; color: var(--ink-2); }
 .leg { display: inline-flex; align-items: center; gap: 6px; }
 .leg-sw { width: 14px; height: 2px; border-radius: 1px; }
 .topo-canvas {
@@ -458,6 +457,138 @@ button { background: none; border: none; cursor: pointer; }
 .svg-node:hover rect.pill { stroke: var(--ink); }
 .svg-node:focus-visible rect.pill { stroke: var(--relay); stroke-width: 2; }
 .svg-node.selected rect.pill { stroke: var(--relay); stroke-width: 2; }
+.svg-edge-label { cursor: pointer; outline: none; }
+.svg-edge-label:hover rect { stroke: var(--ink); }
+.svg-edge-label:focus-visible rect { stroke: var(--relay); stroke-width: 2; }
+
+/* Link Matrix: the overview that scales with device count */
+.mesh-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  font-size: 12.5px;
+  color: var(--ink-2);
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mesh-bar-title { font-weight: 600; color: var(--ink); }
+.mesh-legend { display: flex; align-items: center; gap: 14px; font-size: 12px; color: var(--ink-2); flex-wrap: wrap; }
+.mesh-legend .leg-sw { width: 10px; height: 10px; border-radius: 3px; }
+.mesh-body { padding: 14px; display: flex; flex-direction: column; gap: 14px; }
+.mesh-sub { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.mesh-seg { display: inline-flex; grid-template-columns: none; margin-bottom: 0; }
+.mesh-seg .seg-tab { padding: 0 12px; white-space: nowrap; }
+.mesh-seg .seg-tab:focus-visible { outline: 2px solid var(--relay); outline-offset: 1px; }
+.mesh-hint { font-size: 12.5px; color: var(--ink-2); }
+.mesh-empty {
+  padding: 30px 16px;
+  text-align: center;
+  color: var(--ink-2);
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.mesh-empty strong { display: block; color: var(--ink); font-size: 13.5px; margin-bottom: 4px; }
+.matrix-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+table.matrix { width: auto; min-width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
+table.matrix th, table.matrix td { border-bottom: 1px solid var(--line); padding: 0; }
+table.matrix tr:last-child th, table.matrix tr:last-child td { border-bottom: none; }
+table.matrix thead th {
+  background: var(--ground);
+  color: var(--ink-2);
+  font-weight: 500;
+  font-size: 11.5px;
+  padding: 8px 6px;
+  text-align: center;
+  white-space: nowrap;
+  max-width: 104px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+table.matrix thead th.corner { text-align: left; padding-left: 12px; color: var(--ink-3); }
+table.matrix tbody th {
+  background: var(--ground);
+  text-align: left;
+  padding: 8px 12px;
+  font-weight: 500;
+  font-size: 12px;
+  color: var(--ink);
+  white-space: nowrap;
+  max-width: 168px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  position: sticky;
+  left: 0;
+  z-index: 1;
+}
+.mx-head { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; }
+.mx-name { overflow: hidden; text-overflow: ellipsis; }
+.mx-self { color: var(--ink-3); font-size: 11px; font-weight: 400; }
+.mx-cell { position: relative; width: 100%; min-width: 96px; height: 44px; padding: 4px 6px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px; border-left: 1px solid var(--line); background: var(--surface); color: var(--ink-2); font-size: 11.5px; line-height: 1.25; text-align: center; }
+.mx-cell.is-mismatch::after { content: ""; position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 50%; background: var(--warn); }
+.mx-cell:hover { background: var(--subtle); }
+.mx-cell:focus-visible { outline: 2px solid var(--relay); outline-offset: -2px; }
+.mx-cell .mx-kind { font-weight: 600; }
+.mx-cell .mx-rtt { font-variant-numeric: tabular-nums; color: var(--ink-3); font-size: 10.5px; }
+.mx-cell.is-p2p { background: var(--p2p-tint); color: var(--p2p); }
+.mx-cell.is-p2p .mx-rtt { color: var(--p2p); opacity: 0.85; }
+.mx-cell.is-relay { background: var(--relay-tint); color: var(--relay); }
+.mx-cell.is-relay .mx-rtt { color: var(--relay); opacity: 0.85; }
+.mx-cell.is-pending { color: var(--ink-3); }
+.mx-cell.is-offline { background: var(--ground); color: var(--ink-3); }
+.mx-cell.is-active { box-shadow: inset 0 0 0 2px var(--ink); }
+.mx-cell.is-self { background: var(--ground); color: var(--ink-3); font-size: 11px; }
+
+/* Single-path diagnosis, opened from a matrix cell */
+.path-panel { border: 1px solid var(--line); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.path-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--ground);
+  flex-wrap: wrap;
+}
+.path-title { font-size: 13.5px; font-weight: 600; color: var(--ink); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.path-body { padding: 14px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+.path-block { min-width: 0; }
+.path-block h4 { font-size: 12.5px; font-weight: 600; color: var(--ink); margin-bottom: 8px; }
+.path-route { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink); margin-bottom: 10px; flex-wrap: wrap; }
+.path-route .arrow { color: var(--ink-3); }
+.path-kv { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 12px; font-size: 12.5px; }
+.path-kv dt { color: var(--ink-3); }
+.path-kv dd { color: var(--ink); word-break: break-all; font-variant-numeric: tabular-nums; }
+.path-note { margin-top: 10px; font-size: 12.5px; color: var(--ink-2); line-height: 1.55; }
+.attempt-list { display: flex; flex-direction: column; gap: 6px; }
+.attempt-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--ground);
+  font-size: 12px;
+}
+.attempt-row .at-kind { font-weight: 600; color: var(--ink); white-space: nowrap; }
+.attempt-row .at-addr { font-family: var(--mono); color: var(--ink-2); word-break: break-all; }
+.attempt-row .at-err { grid-column: 2 / -1; color: var(--ink-3); font-size: 11.5px; word-break: break-word; }
+.attempt-row.is-ok { border-color: var(--p2p-line); background: var(--p2p-tint); }
+.attempt-row.is-failed { border-color: var(--danger-line); background: var(--danger-tint); }
+.rtt-strip { display: flex; align-items: flex-end; gap: 3px; height: 46px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); }
+.rtt-bar { flex: 1 1 0; min-width: 4px; max-width: 14px; border-radius: 2px 2px 0 0; background: var(--p2p); opacity: 0.75; }
+.rtt-strip.is-relay .rtt-bar { background: var(--relay); }
+.rtt-meta { margin-top: 6px; font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.path-foot { padding: 10px 14px; border-top: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--ink-3); }
+@media (max-width: 760px) {
+  .path-body { grid-template-columns: minmax(0, 1fr); }
+}
 
 /* Tables */
 .section-block {
@@ -1134,17 +1265,37 @@ tbody tr.selected { background: var(--relay-tint); }
 
     <!-- View: Network -->
     <main id="view-network" class="workspace">
-      <section class="topo-panel">
-        <div class="topo-bar">
-          <span>实时互联拓扑（点击任意节点查看端口与详情）</span>
-          <div class="topo-legend">
-            <span class="leg"><span class="leg-sw" style="background:var(--p2p);"></span>P2P 直连</span>
-            <span class="leg"><span class="leg-sw" style="border-top:2px dashed var(--relay);height:0;"></span>443 WSS 中转</span>
-            <span class="leg"><span class="leg-sw" style="background:var(--line-strong);"></span>待建连</span>
+      <section class="topo-panel" id="meshPanel">
+        <div class="mesh-bar">
+          <span class="mesh-bar-title">实时互联</span>
+          <div class="mesh-legend">
+            <span class="leg"><span class="leg-sw" style="background:var(--p2p-tint);border:1px solid var(--p2p-line);"></span>直连</span>
+            <span class="leg"><span class="leg-sw" style="background:var(--relay-tint);border:1px solid var(--relay-line);"></span>443 中转</span>
+            <span class="leg"><span class="leg-sw" style="background:var(--surface);border:1px solid var(--line-strong);"></span>待建连</span>
+          </div>
+          <div class="seg-tabs mesh-seg" role="group" aria-label="互联视图">
+            <button class="seg-tab" data-mesh-view="matrix" type="button">链路矩阵</button>
+            <button class="seg-tab" data-mesh-view="topology" type="button">聚焦拓扑</button>
           </div>
         </div>
-        <div class="topo-canvas">
-          <svg id="topoSvg" class="topo-svg" viewBox="0 0 960 300" role="group" aria-label="设备互联拓扑"></svg>
+        <div class="mesh-body">
+          <div class="mesh-sub" id="meshSub">
+            <span class="mesh-hint" id="meshHint"></span>
+            <div class="seg-tabs mesh-seg" role="group" aria-label="设备排序">
+              <button class="seg-tab" data-mesh-sort="name" type="button">按名称</button>
+              <button class="seg-tab" data-mesh-sort="issues" type="button">按问题</button>
+            </div>
+          </div>
+          <div id="meshMatrix"></div>
+          <div id="meshTopology" class="hidden">
+            <div class="topo-bar">
+              <span>只画中转、待建连和所选设备的链路，点击连线标签查看详情</span>
+            </div>
+            <div class="topo-canvas">
+              <svg id="topoSvg" class="topo-svg" viewBox="0 0 960 300" role="group" aria-label="设备互联拓扑"></svg>
+            </div>
+          </div>
+          <div id="pathPanel" class="path-panel hidden"></div>
         </div>
       </section>
 
@@ -1503,6 +1654,11 @@ tbody tr.selected { background: var(--relay-tint); }
     rules: [],
     maxDevices: 5,
     selectedDevId: '',
+    // Network overview: "matrix" is the default, "topology" is the focused graph.
+    meshView: 'matrix',
+    meshSort: 'name',
+    selectedPairKey: '',
+    confirmRepunchId: '',
     confirmUnbindId: '',
     confirmDelUserId: '',
     downloads: null,
@@ -1677,13 +1833,26 @@ tbody tr.selected { background: var(--relay-tint); }
     if (v === 'account' && state.user && state.user.is_admin) loadAdminUsers();
     if (v === 'rules') syncRuleSelectors();
     if (v === 'speed') { syncSpeedSelectors(); renderSpeedChart(); }
-    if (v === 'network') renderTopology(buildPairs());
+    if (v === 'network') renderNetwork();
   }
 
   document.querySelectorAll('.nav-item').forEach(btn => {
     btn.addEventListener('click', () => switchView(btn.getAttribute('data-view')));
   });
   $('btnAddDeviceTop').addEventListener('click', () => switchView('downloads'));
+
+  document.querySelectorAll('[data-mesh-view]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.meshView = btn.getAttribute('data-mesh-view') === 'topology' ? 'topology' : 'matrix';
+      renderNetwork();
+    });
+  });
+  document.querySelectorAll('[data-mesh-sort]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.meshSort = btn.getAttribute('data-mesh-sort') === 'issues' ? 'issues' : 'name';
+      renderNetwork();
+    });
+  });
 
   // Auth
   function showAuth() {
@@ -1799,10 +1968,16 @@ tbody tr.selected { background: var(--relay-tint); }
 
   $('btnRefresh').addEventListener('click', () => { loadOverview(); toast('已同步最新状态'); });
 
+  // isLinkUsable reports whether a link carries traffic in one of the two
+  // modes. A link counts as established only when both sides see the same mode.
+  function isLinkUsable(mode) {
+    return mode === 'p2p' || mode === 'relay';
+  }
+
   function buildPairs() {
-    const pairs = new Map();
+    // Keyed by unordered pair; each entry keeps every one-sided report.
+    const reports = new Map();
     const onlineSet = new Set(state.devices.filter(d => d.online).map(d => d.id));
-    const rank = (m) => m === 'p2p' ? 3 : m === 'relay' ? 2 : m === 'connecting' ? 1 : 0;
     for (const d of state.devices) {
       if (!d.online || !d.links) continue;
       for (const lk of d.links) {
@@ -1810,21 +1985,100 @@ tbody tr.selected { background: var(--relay-tint); }
         const a = d.id < lk.peer_id ? d.id : lk.peer_id;
         const b = d.id < lk.peer_id ? lk.peer_id : d.id;
         const k = a + '|' + b;
-        const prev = pairs.get(k);
-        const since = lk.connected_since || 0;
-        if (!prev || rank(lk.mode) > rank(prev.mode)) {
-          pairs.set(k, { a, b, mode: lk.mode, rtt_ms: lk.rtt_ms, connected_since: since });
-        } else if (lk.mode === prev.mode) {
-          const bestRtt = (lk.rtt_ms > 0 && (!prev.rtt_ms || lk.rtt_ms < prev.rtt_ms)) ? lk.rtt_ms : prev.rtt_ms;
-          let mergedSince = prev.connected_since || 0;
-          if (since > 0) {
-            mergedSince = mergedSince > 0 ? Math.max(mergedSince, since) : since;
-          }
-          pairs.set(k, { a, b, mode: lk.mode, rtt_ms: bestRtt, connected_since: mergedSince });
+        let entry = reports.get(k);
+        if (!entry) {
+          entry = { a, b, list: [] };
+          reports.set(k, entry);
         }
+        entry.list.push({ from: d.id, lk });
       }
     }
-    return Array.from(pairs.values());
+
+    const pairs = [];
+    const avg = (vals) => vals.length ? Math.round(vals.reduce((s, v) => s + v, 0) / vals.length) : 0;
+    const longest = (rs) => rs
+      .map(r => (Array.isArray(r.lk.rtt_history) ? r.lk.rtt_history.filter(v => v > 0) : []))
+      .sort((x, y) => y.length - x.length)[0] || [];
+    for (const [k, entry] of reports) {
+      const list = entry.list;
+      // A link is confirmed only when both sides see it in the same mode.
+      const usable = list.filter(r => isLinkUsable(r.lk.mode));
+      const sameMode = usable.length === 2 && usable[0].lk.mode === usable[1].lk.mode;
+      // If either side already relays, traffic reaches the server in at least
+      // one direction, so show the relayed state and flag the disagreement.
+      const relayed = usable.filter(r => r.lk.mode === 'relay');
+      const pair = {
+        key: k,
+        a: entry.a,
+        b: entry.b,
+        mode: sameMode ? usable[0].lk.mode : (relayed.length ? 'relay' : (list.some(r => r.lk.mode === 'connecting') ? 'connecting' : 'idle')),
+        mismatch: !sameMode && relayed.length > 0,
+        rtt_ms: 0,
+        connected_since: 0,
+        remote_udp: '',
+        path_kind: '',
+        reports: list,
+        last_punch: null,
+        rtt_history: []
+      };
+      if (sameMode) {
+        pair.connected_since = Math.max(usable[0].lk.connected_since || 0, usable[1].lk.connected_since || 0);
+        // The punch is run by the device with the smaller ID, so prefer its
+        // view of the remote address: that is the one its candidate log uses.
+        const fromA = usable.find(r => r.from === pair.a);
+        pair.remote_udp = (fromA && fromA.lk.remote_udp) || usable[0].lk.remote_udp || usable[1].lk.remote_udp || '';
+        pair.path_kind = (fromA && fromA.lk.path_kind) || usable[0].lk.path_kind || usable[1].lk.path_kind || '';
+        pair.rtt_ms = avg(usable.map(r => r.lk.rtt_ms).filter(v => v > 0));
+        // Both sides sample the same path; keep the longer series.
+        pair.rtt_history = longest(usable);
+      } else if (relayed.length) {
+        pair.connected_since = Math.max.apply(null, relayed.map(r => r.lk.connected_since || 0));
+        pair.rtt_ms = avg(relayed.map(r => r.lk.rtt_ms).filter(v => v > 0));
+        pair.rtt_history = longest(relayed);
+      }
+      // The hole punch is always run by the device with the smaller ID, so
+      // only its report carries the candidate log.
+      const puncher = list.find(r => r.from === pair.a && r.lk.attempts && r.lk.attempts.length);
+      if (puncher) pair.last_punch = { attempts: puncher.lk.attempts, at: puncher.lk.attempts_at || 0 };
+      pairs.push(pair);
+    }
+    return pairs;
+  }
+
+  const pairKey = (a, b) => a < b ? a + '|' + b : b + '|' + a;
+
+  function pathKindLabel(kind) {
+    if (kind === 'lan') return '内网';
+    if (kind === 'ipv6') return '公网 IPv6';
+    if (kind === 'public') return '公网 IPv4';
+    return '';
+  }
+
+  function cellSummary(pair) {
+    if (!pair) return { cls: 'is-pending', kind: '待建连', rtt: '' };
+    if (pair.mode === 'p2p') {
+      return { cls: 'is-p2p', kind: pathKindLabel(pair.path_kind) || '直连', rtt: pair.rtt_ms > 0 ? pair.rtt_ms + ' ms' : '' };
+    }
+    if (pair.mode === 'relay') {
+      return { cls: 'is-relay', kind: '中转', rtt: pair.rtt_ms > 0 ? pair.rtt_ms + ' ms' : '' };
+    }
+    if (pair.mode === 'connecting') return { cls: 'is-pending', kind: '连接中', rtt: '' };
+    return { cls: 'is-pending', kind: '待建连', rtt: '' };
+  }
+
+  // deviceIssueScore ranks devices by how much attention their links need.
+  function deviceIssueScore(dev, pairMap) {
+    let score = 0;
+    for (const other of state.devices) {
+      if (other.id === dev.id) continue;
+      if (!dev.online || !other.online) { score += 1; continue; }
+      const pair = pairMap.get(pairKey(dev.id, other.id));
+      if (!pair) { score += 2; continue; }
+      if (pair.mode === 'relay') score += 3;
+      else if (pair.mode !== 'p2p') score += 4;
+    }
+    if (!dev.online) score += 100;
+    return score;
   }
 
   function renderAll() {
@@ -1852,11 +2106,323 @@ tbody tr.selected { background: var(--relay-tint); }
     if (tunnelCount > 0) parts.push(tunnelCount + ' 个本地入口');
     $('liveSummary').innerHTML = '<span class="dot ' + (onlineDevs.length ? 'dot-on' : 'dot-off') + '"></span>' + esc(parts.join('，'));
 
-    renderTopology(pairs);
+    renderNetwork();
     renderDevicesTable();
     renderRulesTables();
     syncSpeedSelectors();
     if (state.selectedDevId) renderDrawer();
+  }
+
+  // fillPairs adds an idle entry for every online pair that has not reported
+  // a link yet, so every cell of the matrix has something to show.
+  function fillPairs(pairs) {
+    const out = pairs.slice();
+    const seen = new Set(pairs.map(p => p.key));
+    const online = state.devices.filter(d => d.online);
+    for (let i = 0; i < online.length; i++) {
+      for (let j = i + 1; j < online.length; j++) {
+        const k = pairKey(online[i].id, online[j].id);
+        if (seen.has(k)) continue;
+        const a = online[i].id < online[j].id ? online[i].id : online[j].id;
+        const b = online[i].id < online[j].id ? online[j].id : online[i].id;
+        out.push({ key: k, a, b, mode: 'idle', rtt_ms: 0, connected_since: 0, remote_udp: '', path_kind: '', reports: [], last_punch: null, rtt_history: [] });
+      }
+    }
+    return out;
+  }
+
+  function meshDevices(pairs) {
+    const pairMap = new Map(pairs.map(p => [p.key, p]));
+    const devs = state.devices.slice();
+    const byName = (x, y) => String(x.name || '').localeCompare(String(y.name || ''), 'zh-Hans-CN');
+    if (state.meshSort === 'issues') {
+      devs.sort((x, y) => deviceIssueScore(y, pairMap) - deviceIssueScore(x, pairMap) || byName(x, y));
+    } else {
+      devs.sort(byName);
+    }
+    return { devs, pairMap };
+  }
+
+  function selectPair(key) {
+    state.selectedPairKey = state.selectedPairKey === key ? '' : key;
+    state.confirmRepunchId = '';
+    renderNetwork();
+  }
+
+  function renderNetwork() {
+    const pairs = fillPairs(buildPairs());
+    const pairMap = new Map(pairs.map(p => [p.key, p]));
+    if (state.selectedPairKey && !pairMap.has(state.selectedPairKey)) {
+      state.selectedPairKey = '';
+      state.confirmRepunchId = '';
+    }
+    document.querySelectorAll('[data-mesh-view]').forEach(btn => {
+      const on = btn.getAttribute('data-mesh-view') === state.meshView;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    document.querySelectorAll('[data-mesh-sort]').forEach(btn => {
+      const on = btn.getAttribute('data-mesh-sort') === state.meshSort;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    const isMatrix = state.meshView === 'matrix';
+    $('meshMatrix').classList.toggle('hidden', !isMatrix);
+    $('meshSub').classList.toggle('hidden', !isMatrix);
+    $('meshTopology').classList.toggle('hidden', isMatrix);
+
+    if (isMatrix) {
+      const online = state.devices.filter(d => d.online);
+      const possible = online.length * (online.length - 1) / 2;
+      const direct = pairs.filter(p => p.mode === 'p2p').length;
+      const relay = pairs.filter(p => p.mode === 'relay').length;
+      const pending = Math.max(possible - direct - relay, 0);
+      let hint;
+      if (state.devices.length < 2) hint = '至少绑定 2 台设备后，这里会显示它们之间的链路。';
+      else if (online.length < 2) hint = '在线设备不足 2 台，暂无链路。';
+      else hint = '在线设备之间共 ' + possible + ' 对链路：' + direct + ' 条直连，' + relay + ' 条中转，' + pending + ' 条待建连。点击任一格查看诊断。';
+      $('meshHint').textContent = hint;
+      renderMatrix(pairs);
+    } else {
+      renderTopology(pairs);
+    }
+    renderPathPanel(pairs);
+  }
+
+  function renderMatrix(pairs) {
+    const box = $('meshMatrix');
+    if (!state.devices.length) {
+      box.innerHTML = '<div class="mesh-empty"><strong>还没有绑定任何设备</strong>添加设备后，这里会显示每对设备之间的链路状态。</div>';
+      return;
+    }
+    const { devs, pairMap } = meshDevices(pairs);
+    const headCell = (d) => '<th scope="col" title="' + esc(d.name) + '"><span class="mx-head"><span class="dot ' + (d.online ? 'dot-on' : 'dot-off') + '"></span><span class="mx-name">' + esc(d.name) + '</span></span></th>';
+    let html = '<div class="matrix-scroll"><table class="matrix"><thead><tr><th class="corner" scope="col">设备 / 对端</th>';
+    for (const d of devs) html += headCell(d);
+    html += '</tr></thead><tbody>';
+    for (const row of devs) {
+      html += '<tr><th scope="row" title="' + esc(row.name) + '"><span class="mx-head"><span class="dot ' + (row.online ? 'dot-on' : 'dot-off') + '"></span><span class="mx-name">' + esc(row.name) + '</span></span></th>';
+      for (const col of devs) {
+        if (row.id === col.id) {
+          html += '<td><div class="mx-cell is-self">本机</div></td>';
+          continue;
+        }
+        if (!row.online || !col.online) {
+          html += '<td><div class="mx-cell is-offline"><span class="mx-kind">离线</span></div></td>';
+          continue;
+        }
+        const key = pairKey(row.id, col.id);
+        const pair = pairMap.get(key);
+        const s = cellSummary(pair);
+        const active = state.selectedPairKey === key ? ' is-active' : '';
+        const mismatch = pair && pair.mismatch ? ' is-mismatch' : '';
+        const label = row.name + ' 与 ' + col.name + '：' + s.kind + (s.rtt ? '，' + s.rtt : '') + (pair && pair.mismatch ? '，两端上报的状态不一致' : '');
+        html += '<td><button type="button" class="mx-cell ' + s.cls + active + mismatch + '" data-pair="' + esc(key) + '" aria-pressed="' + (state.selectedPairKey === key ? 'true' : 'false') + '" aria-label="' + esc(label) + '">'
+          + '<span class="mx-kind">' + esc(s.kind) + '</span>'
+          + (s.rtt ? '<span class="mx-rtt">' + esc(s.rtt) + '</span>' : '')
+          + '</button></td>';
+      }
+      html += '</tr>';
+    }
+    html += '</tbody></table></div>';
+    // A live refresh rebuilds the table, so keep the user's place and focus.
+    const prevScroll = box.querySelector('.matrix-scroll');
+    const scrollLeft = prevScroll ? prevScroll.scrollLeft : 0;
+    const focusedPair = document.activeElement && box.contains(document.activeElement)
+      ? document.activeElement.getAttribute('data-pair') : '';
+    box.innerHTML = html;
+    const nextScroll = box.querySelector('.matrix-scroll');
+    if (nextScroll) nextScroll.scrollLeft = scrollLeft;
+    box.querySelectorAll('[data-pair]').forEach(el => {
+      el.addEventListener('click', () => selectPair(el.getAttribute('data-pair')));
+      if (focusedPair && el.getAttribute('data-pair') === focusedPair) el.focus();
+    });
+  }
+
+  function pairModeTag(pair) {
+    if (pair.mode === 'p2p') return '<span class="tag tag-p2p">直连</span>';
+    if (pair.mode === 'relay') return '<span class="tag tag-relay">443 中转</span>';
+    if (pair.mode === 'connecting') return '<span class="tag tag-warn">连接中</span>';
+    return '<span class="tag">待建连</span>';
+  }
+
+  function pathExplanation(pair) {
+    if (pair.mode === 'p2p') {
+      if (pair.path_kind === 'lan') return '两台设备通过内网地址直连，流量不经过服务器。';
+      if (pair.path_kind === 'ipv6') return '两台设备通过公网 IPv6 直连，流量不经过服务器。';
+      if (pair.path_kind === 'public') return '两台设备通过公网 IPv4 直连，流量不经过服务器。';
+      return '两台设备已直连，流量不经过服务器。客户端没有上报这条链路实际使用的地址类型。';
+    }
+    if (pair.mode === 'relay') return '直连尚未建立，流量经服务器 443 中转，延迟和吞吐都会受影响。客户端会继续在后台重试打洞。';
+    if (pair.mode === 'connecting') return '正在打洞，结果尚未确定。';
+    return '两台设备都在线，但这条链路尚未建立。';
+  }
+
+  function relayHints(a, b) {
+    const hints = [];
+    for (const d of [a, b]) {
+      const nat = d.nat_type || '';
+      const who = '「' + d.name + '」';
+      if (nat.includes('UDP已禁用')) hints.push(who + '已禁用 UDP，只能走中转。');
+      else if (nat.includes('UDP受限')) hints.push(who + '的 STUN 探测失败，没有可用的公网地址。');
+      else if (nat.includes('Symmetric')) hints.push(who + '位于对称 NAT，对不同目标会分配不同端口，打洞成功率低。');
+      else if (nat.includes('多出口')) hints.push(who + '检测到多出口或代理分流，打洞可能失败。');
+    }
+    return hints;
+  }
+
+  function attemptKindLabel(at) {
+    const base = at.kind === 'host' ? '网卡地址' : at.kind === 'srflx' ? 'STUN 反射' : at.kind === 'learned' ? '对端实发地址' : '其他';
+    const path = pathKindLabel(at.path_kind);
+    return path ? base + ' · ' + path : base;
+  }
+
+  function reportModeLabel(mode) {
+    if (mode === 'p2p') return '直连';
+    if (mode === 'relay') return '443 中转';
+    if (mode === 'connecting') return '打洞中';
+    return '未建连';
+  }
+
+  // mismatchText says what each side reports when the two sides disagree.
+  function mismatchText(pair, devMap) {
+    const seen = new Set();
+    const parts = [];
+    for (const r of pair.reports) {
+      if (seen.has(r.from)) continue;
+      seen.add(r.from);
+      const d = devMap.get(r.from);
+      parts.push('「' + (d ? d.name : r.from) + '」看到的状态是「' + reportModeLabel(r.lk.mode) + '」');
+    }
+    return parts.join('，') + '。状态还在切换中，链路稳定后会一致；此时流量至少有一个方向经过服务器。';
+  }
+
+  function rttStripHtml(pair) {
+    const hist = pair.rtt_history || [];
+    if (hist.length < 2) return '';
+    const max = Math.max.apply(null, hist);
+    const min = Math.min.apply(null, hist);
+    const bars = hist.map(v => '<span class="rtt-bar" style="height:' + Math.max(6, Math.round(v / max * 34)) + 'px" title="' + v + ' ms"></span>').join('');
+    return '<h4 style="margin-top:14px;">最近延迟</h4>'
+      + '<div class="rtt-strip' + (pair.mode === 'relay' ? ' is-relay' : '') + '" role="img" aria-label="最近 ' + hist.length + ' 次延迟探测，最低 ' + min + ' 毫秒，最高 ' + max + ' 毫秒">' + bars + '</div>'
+      + '<div class="rtt-meta">最近 ' + hist.length + ' 次探测：最低 ' + min + ' ms，最高 ' + max + ' ms</div>';
+  }
+
+  function renderPathPanel(pairs) {
+    const panel = $('pathPanel');
+    const pair = pairs.find(p => p.key === state.selectedPairKey);
+    const devMap = new Map(state.devices.map(d => [d.id, d]));
+    const a = pair ? devMap.get(pair.a) : null;
+    const b = pair ? devMap.get(pair.b) : null;
+    if (!pair || !a || !b) {
+      panel.classList.add('hidden');
+      panel.innerHTML = '';
+      return;
+    }
+    panel.classList.remove('hidden');
+
+    const bothOnline = a.online && b.online;
+    const route = pair.mode === 'p2p'
+      ? (pathKindLabel(pair.path_kind) || '直连')
+      : pair.mode === 'relay' ? '经服务器 443 中转' : pair.mode === 'connecting' ? '打洞中' : '尚未建连';
+    const addr = pair.mode === 'p2p' ? (pair.remote_udp || '未上报') : pair.mode === 'relay' ? '服务器转发' : '—';
+    const rtt = pair.rtt_ms > 0 ? pair.rtt_ms + ' ms' : '—';
+    const stable = pair.connected_since > 0
+      ? '<span class="num" data-since="' + pair.connected_since + '">' + esc(fmtDuration(pair.connected_since)) + '</span>'
+      : '—';
+    const hints = pair.mode === 'relay' ? relayHints(a, b) : [];
+
+    let attemptsHtml;
+    if (pair.last_punch && pair.last_punch.attempts.length) {
+      const rows = pair.last_punch.attempts.map(at => {
+        const inUse = pair.mode === 'p2p' && at.result === 'ok' && at.addr && at.addr === pair.remote_udp;
+        const cls = at.result === 'ok' ? ' is-ok' : at.result === 'failed' ? ' is-failed' : '';
+        const tag = inUse
+          ? '<span class="tag tag-p2p">使用中</span>'
+          : at.result === 'ok'
+            ? '<span class="tag" title="这条路径握手成功，但不是当前承载流量的那条">' + (pair.mode === 'p2p' ? '连通，未采用' : '曾连通') + '</span>'
+          : at.result === 'failed'
+            ? '<span class="tag tag-danger">失败</span>'
+            : '<span class="tag" title="竞速已结束，这条路径没有得出结果">未完成</span>';
+        const err = at.result === 'failed' && at.error ? '<div class="at-err">' + esc(at.error) + '</div>' : '';
+        return '<div class="attempt-row' + cls + '"><span class="at-kind">' + esc(attemptKindLabel(at)) + '</span>'
+          + '<span class="at-addr">' + esc(at.addr || '未上报地址') + '</span>' + tag + err + '</div>';
+      }).join('');
+      const when = pair.last_punch.at > 0 ? relTime(pair.last_punch.at) : '时间未知';
+      let fellBack = '';
+      if (pair.mode === 'relay') {
+        fellBack = pair.last_punch.attempts.some(at => at.result === 'ok')
+          ? '<div class="path-note">上次打洞有候选握手成功，但直连随后中断，链路回退到中转。</div>'
+          : '<div class="path-note">上次打洞没有候选成功，链路因此回退到中转。</div>';
+      }
+      attemptsHtml = '<div class="attempt-list">' + rows + '</div>'
+        + '<div class="path-note">由「' + esc(a.name) + '」发起并记录，' + esc(when) + '。</div>' + fellBack;
+    } else {
+      attemptsHtml = '<div class="path-note">没有收到打洞记录。打洞由两台设备中 ID 较小的一方发起并记录，旧版本客户端不会上报。</div>';
+    }
+
+    const confirming = state.confirmRepunchId === pair.a;
+    const repunchBtn = !a.online ? '' : confirming
+      ? '<button class="btn btn-sm" id="pathRepunchCancel" type="button">取消</button>'
+        + '<button class="btn btn-danger-solid btn-sm" id="pathRepunch" type="button">确认重新打洞</button>'
+      : '<button class="btn btn-sm" id="pathRepunch" type="button">重新打洞</button>';
+
+    const mismatchNote = pair.mismatch
+      ? '<div class="path-note">' + esc(mismatchText(pair, devMap)) + '</div>'
+      : '';
+    const focusedId = document.activeElement && panel.contains(document.activeElement) ? document.activeElement.id : '';
+    panel.innerHTML = ''
+      + '<div class="path-head"><div class="path-title"><span>' + esc(a.name) + '</span><span class="arrow">→</span><span>' + esc(b.name) + '</span>' + pairModeTag(pair)
+      + (pair.mismatch ? '<span class="tag tag-warn">两端状态不一致</span>' : '') + '</div>'
+      + '<button class="btn btn-ghost btn-sm" id="pathClose" type="button">关闭</button></div>'
+      + '<div class="path-body">'
+      + '<div class="path-block"><h4>现在走哪条路</h4>'
+      + '<dl class="path-kv">'
+      + '<dt>链路类型</dt><dd>' + esc(route) + '</dd>'
+      + '<dt>对端地址</dt><dd class="mono">' + esc(addr) + '</dd>'
+      + '<dt>延迟</dt><dd>' + esc(rtt) + '</dd>'
+      + '<dt>已稳定连接</dt><dd>' + stable + '</dd>'
+      + '<dt>' + esc(a.name) + ' 的 NAT</dt><dd>' + (a.online ? natTag(a.nat_type) : '<span class="tag">离线</span>') + '</dd>'
+      + '<dt>' + esc(b.name) + ' 的 NAT</dt><dd>' + (b.online ? natTag(b.nat_type) : '<span class="tag">离线</span>') + '</dd>'
+      + '</dl>'
+      + '<div class="path-note">' + esc(pathExplanation(pair)) + '</div>'
+      + mismatchNote
+      + hints.map(h => '<div class="path-note">' + esc(h) + '</div>').join('')
+      + '</div>'
+      + '<div class="path-block"><h4>上次打洞尝试</h4>' + attemptsHtml + rttStripHtml(pair) + '</div>'
+      + '</div>'
+      + '<div class="path-foot"><div>重新打洞会让「' + esc(a.name) + '」重建 UDP 端口，中断它现有的全部直连后重新打洞。</div>'
+      + '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">'
+      + '<button class="btn btn-sm" id="pathSpeed" type="button"' + (bothOnline ? '' : ' disabled') + '>测速</button>'
+      + repunchBtn
+      + '</div></div>';
+
+    if (focusedId) {
+      const again = document.getElementById(focusedId);
+      if (again) again.focus();
+    }
+    $('pathClose').addEventListener('click', () => selectPair(pair.key));
+    const speed = $('pathSpeed');
+    if (speed) speed.addEventListener('click', () => {
+      switchView('speed');
+      syncSpeedSelectors(a.id, b.id);
+    });
+    const cancel = $('pathRepunchCancel');
+    if (cancel) cancel.addEventListener('click', () => { state.confirmRepunchId = ''; renderPathPanel(pairs); });
+    const repunch = $('pathRepunch');
+    if (repunch) repunch.addEventListener('click', async () => {
+      if (state.confirmRepunchId !== pair.a) {
+        state.confirmRepunchId = pair.a;
+        renderPathPanel(pairs);
+        return;
+      }
+      state.confirmRepunchId = '';
+      try {
+        await req('/devices/' + encodeURIComponent(pair.a) + '/repunch', { method: 'POST' });
+        toast('已下发重新打洞指令');
+      } catch (err) { toast(err.message, true); }
+      loadOverview();
+    });
   }
 
   function fitNodeLabel(text, maxUnits) {
@@ -1911,28 +2477,29 @@ tbody tr.selected { background: var(--relay-tint); }
     return `M ${x1} ${anchorY} C ${x1} ${controlY} ${x2} ${controlY} ${x2} ${anchorY}`;
   }
 
-  function linkLabelMarkup(lk, kind, x, y) {
+  function linkLabelMarkup(lk, kind, x, y, active) {
     const palette = kind === 'p2p'
       ? { ink: 'var(--p2p)', tint: 'var(--p2p-tint)', line: 'var(--p2p-line)' }
       : kind === 'relay'
         ? { ink: 'var(--relay)', tint: 'var(--relay-tint)', line: 'var(--relay-line)' }
         : { ink: 'var(--ink-3)', tint: 'var(--surface)', line: 'var(--line-strong)' };
     const title = kind === 'p2p'
-      ? (lk.rtt_ms > 0 ? 'P2P ' + lk.rtt_ms + ' ms' : 'P2P 直连')
+      ? ((pathKindLabel(lk.path_kind) || '直连') + (lk.rtt_ms > 0 ? ' ' + lk.rtt_ms + ' ms' : ''))
       : kind === 'relay'
         ? (lk.rtt_ms > 0 ? '中转 ' + lk.rtt_ms + ' ms' : '443 中转')
         : (lk.mode === 'connecting' ? '连接中' : '待建连');
     const since = kind === 'pending' ? 0 : (lk.connected_since || 0);
-    const open = `<g data-link-label="1" transform="translate(${x},${y})">`;
+    const stroke = active ? ' stroke="var(--ink)" stroke-width="2"' : '';
+    const open = `<g class="svg-edge-label" data-link-label="1" data-pair="${esc(lk.key)}" tabindex="0" role="button" transform="translate(${x},${y})">`;
     if (since > 0) {
       return open + `
-        <rect x="-52" y="-15" width="104" height="30" rx="7" fill="${palette.tint}" stroke="${palette.line}" stroke-width="1"/>
+        <rect x="-52" y="-15" width="104" height="30" rx="7" fill="${palette.tint}" stroke="${palette.line}"${stroke}/>
         <text x="0" y="-2" text-anchor="middle" fill="${palette.ink}" font-size="10.5" font-weight="600" style="font-variant-numeric:tabular-nums;">${esc(title)}</text>
         <text x="0" y="10" text-anchor="middle" fill="${palette.ink}" font-size="9" opacity="0.88" style="font-variant-numeric:tabular-nums;" data-since="${since}" data-since-prefix="已稳连 ">已稳连 ${esc(fmtDuration(since))}</text>
       </g>`;
     }
     return open + `
-      <rect x="-40" y="-11" width="80" height="22" rx="6" fill="${palette.tint}" stroke="${palette.line}" stroke-width="1"/>
+      <rect x="-40" y="-11" width="80" height="22" rx="6" fill="${palette.tint}" stroke="${palette.line}"${stroke}/>
       <text x="0" y="4" text-anchor="middle" fill="${palette.ink}" font-size="10.5" font-weight="600" style="font-variant-numeric:tabular-nums;">${esc(title)}</text>
     </g>`;
   }
@@ -1943,6 +2510,12 @@ tbody tr.selected { background: var(--relay-tint); }
     const slots = Math.max(state.maxDevices || 0, state.devices.length, 1);
     const margin = 36, nodeW = 164, nodeH = 48, nodePitch = nodeW + 16;
     const laneGap = 36, labelHalf = 15, labelGap = 22;
+
+    // Focus: show what needs attention and what the user asked for, and fold
+    // the rest. The matrix is where the full picture lives.
+    const focus = state.selectedPairKey;
+    const picked = pairs.filter(p => p.mode !== 'p2p' || p.key === focus
+      || (state.selectedDevId && (p.a === state.selectedDevId || p.b === state.selectedDevId)));
 
     // Keep nodes legible: grow the drawing (and scroll) instead of squeezing.
     const minW = margin * 2 + nodeW + (slots - 1) * nodePitch;
@@ -1955,8 +2528,8 @@ tbody tr.selected { background: var(--relay-tint); }
     state.devices.forEach((d, i) => { if (i < slots) devPos.set(d.id, coords[i]); });
 
     // Relay links run above the device row, everything else runs below it.
-    const relayPack = packEdgeLanes(pairs.filter(p => p.mode === 'relay'), devPos);
-    const belowPack = packEdgeLanes(pairs.filter(p => p.mode !== 'relay'), devPos);
+    const relayPack = packEdgeLanes(picked.filter(p => p.mode === 'relay'), devPos);
+    const belowPack = packEdgeLanes(picked.filter(p => p.mode !== 'relay'), devPos);
 
     const hubTop = 18, hubH = 36, hubBottom = hubTop + hubH;
     const relayFarY = hubBottom + 20 + labelHalf;
@@ -1966,7 +2539,15 @@ tbody tr.selected { background: var(--relay-tint); }
     const nodeBottom = nodeTop + nodeH;
     const belowNearY = nodeBottom + labelGap + labelHalf;
     const belowFarY = belowNearY + Math.max(belowPack.count - 1, 0) * laneGap;
-    const H = belowPack.count ? belowFarY + labelHalf + labelGap : nodeBottom + 24;
+    // With nothing to draw the graph still explains itself, below the nodes.
+    let note = '';
+    if (!picked.length) {
+      note = pairs.length
+        ? '所有链路都是直连，没有需要关注的连线。点设备可查看它的全部链路。'
+        : '在线设备不足 2 台，暂无链路。';
+    }
+    const noteH = note ? 30 : 0;
+    const H = (belowPack.count ? belowFarY + labelHalf + labelGap : nodeBottom + 24) + noteH;
     coords.forEach(c => { c.y = nodeY; });
 
     svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
@@ -1992,16 +2573,17 @@ tbody tr.selected { background: var(--relay-tint); }
     const drawEdge = (item, kind, anchorY, apexY) => {
       const p1 = devPos.get(item.lk.a), p2 = devPos.get(item.lk.b);
       const dPath = edgeCurve(p1.x, p2.x, anchorY, apexY);
+      const active = item.lk.key === focus;
       if (kind === 'p2p') {
-        out += `<path d="${dPath}" fill="none" stroke="var(--p2p)" stroke-width="2"/>`;
+        out += `<path d="${dPath}" fill="none" stroke="var(--p2p)" stroke-width="${active ? 3 : 2}"/>`;
         if (animate) out += `<circle r="3.2" fill="var(--p2p)"><animateMotion dur="2.2s" repeatCount="indefinite" path="${dPath}"/></circle>`;
       } else if (kind === 'relay') {
-        out += `<path d="${dPath}" fill="none" stroke="var(--relay)" stroke-width="1.8" stroke-dasharray="5 5"/>`;
+        out += `<path d="${dPath}" fill="none" stroke="var(--relay)" stroke-width="${active ? 2.6 : 1.8}" stroke-dasharray="5 5"/>`;
         if (animate) out += `<circle r="2.8" fill="var(--relay)"><animateMotion dur="3s" repeatCount="indefinite" path="${dPath}"/></circle>`;
       } else {
         out += `<path d="${dPath}" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="2 5"/>`;
       }
-      labels.push(linkLabelMarkup(item.lk, kind, (p1.x + p2.x) / 2, apexY));
+      labels.push(linkLabelMarkup(item.lk, kind, (p1.x + p2.x) / 2, apexY, active));
     };
 
     for (const item of relayPack.items) drawEdge(item, 'relay', nodeTop, relayNearY - item.lane * laneGap);
@@ -2011,6 +2593,9 @@ tbody tr.selected { background: var(--relay-tint); }
     }
     // Labels go last so no line is ever drawn across one.
     out += labels.join('');
+    if (note) {
+      out += `<text x="${W / 2}" y="${nodeBottom + 20}" text-anchor="middle" fill="var(--ink-3)" font-size="12">${esc(note)}</text>`;
+    }
 
     // Device pills & empty slots
     for (let i = 0; i < slots; i++) {
@@ -2023,7 +2608,7 @@ tbody tr.selected { background: var(--relay-tint); }
         </g>`;
         continue;
       }
-      const sel = state.selectedDevId === d.id ? ' selected' : '';
+      const sel = (state.selectedDevId === d.id || (focus && (d.id === focus.split('|')[0] || d.id === focus.split('|')[1]))) ? ' selected' : '';
       const shortName = fitNodeLabel(d.name, 10);
       const osTag = (d.os || 'peer') + '/' + (d.arch || 'amd64');
       out += `<g class="svg-node${sel}" data-node-id="${esc(d.id)}" tabindex="0" role="button" aria-label="查看 ${esc(d.name)} 的端口与详情" transform="translate(${p.x},${p.y})">
@@ -2047,13 +2632,16 @@ tbody tr.selected { background: var(--relay-tint); }
     svg.querySelectorAll('[data-go-dl]').forEach(el => {
       activate(el, () => switchView('downloads'));
     });
+    svg.querySelectorAll('[data-pair]').forEach(el => {
+      activate(el, () => selectPair(el.getAttribute('data-pair')));
+    });
   }
 
   let topoResizeTimer = 0;
   window.addEventListener('resize', () => {
     clearTimeout(topoResizeTimer);
     topoResizeTimer = setTimeout(() => {
-      if (state.user) renderTopology(buildPairs());
+      if (state.user && state.view === 'network' && state.meshView === 'topology') renderNetwork();
     }, 120);
   });
 
@@ -2152,7 +2740,7 @@ tbody tr.selected { background: var(--relay-tint); }
     state.selectedDevId = devId;
     state.confirmUnbindId = '';
     $('drawerMask').classList.remove('hidden');
-    renderTopology(buildPairs());
+    renderNetwork();
     renderDevicesTable();
     renderDrawer();
   }
@@ -2160,7 +2748,7 @@ tbody tr.selected { background: var(--relay-tint); }
     state.selectedDevId = '';
     state.confirmUnbindId = '';
     $('drawerMask').classList.add('hidden');
-    renderTopology(buildPairs());
+    renderNetwork();
     renderDevicesTable();
   }
   $('btnCloseDrawer').addEventListener('click', closeDrawer);

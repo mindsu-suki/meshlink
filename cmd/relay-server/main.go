@@ -90,6 +90,93 @@ func candidateListsEqual(a, b []proto.Candidate) bool {
 	return true
 }
 
+const (
+	maxLinkAttempts     = 24
+	maxAttemptAddrLen   = 128
+	maxAttemptErrorRune = 120
+	// A client clock can run slightly ahead of the server, so a punch
+	// timestamp from the near future is still believable.
+	maxClockSkewSeconds = 600
+)
+
+// sanitizeLinkAttempts keeps only well-formed punch records. Clients report
+// them, so every field is checked before it reaches the console.
+func sanitizeLinkAttempts(in []proto.PathAttempt) []proto.PathAttempt {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]proto.PathAttempt, 0, len(in))
+	for _, at := range in {
+		if len(out) == maxLinkAttempts {
+			break
+		}
+		switch at.Kind {
+		case "host", "srflx", "learned", "other":
+		default:
+			continue
+		}
+		switch at.Network {
+		case "", "udp4", "udp6":
+		default:
+			continue
+		}
+		switch at.Result {
+		case "ok", "failed", "skipped":
+		default:
+			continue
+		}
+		if len(at.Addr) > maxAttemptAddrLen {
+			continue
+		}
+		if at.Addr != "" {
+			host, _, err := net.SplitHostPort(at.Addr)
+			if err != nil || net.ParseIP(host) == nil {
+				continue
+			}
+			at.PathKind = proto.ClassifyPathKind(at.Addr)
+		} else {
+			at.PathKind = ""
+		}
+		if runes := []rune(at.Error); len(runes) > maxAttemptErrorRune {
+			at.Error = string(runes[:maxAttemptErrorRune])
+		}
+		if at.Result != "failed" {
+			at.Error = ""
+		}
+		out = append(out, at)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+const (
+	maxRTTHistorySamples = 24
+	maxRTTHistoryMs      = 60000
+)
+
+// sanitizeRTTHistory keeps only plausible RTT samples reported by a client.
+func sanitizeRTTHistory(in []int) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	if len(in) > maxRTTHistorySamples {
+		in = in[len(in)-maxRTTHistorySamples:]
+	}
+	out := make([]int, 0, len(in))
+	for _, ms := range in {
+		if ms < 1 || ms > maxRTTHistoryMs {
+			continue
+		}
+		out = append(out, ms)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (p *livePeer) sendJSON(msg proto.MeshMsg) error {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
@@ -1426,6 +1513,22 @@ func (s *appServer) handleMeshWS(w http.ResponseWriter, r *http.Request) {
 				} else {
 					delete(lp.linkSince, lk.PeerID)
 					lk.ConnectedSince = 0
+				}
+				// The path kind is derived here, never taken from the client,
+				// so every device classifies the same address the same way.
+				if lk.Mode == "p2p" {
+					lk.PathKind = proto.ClassifyPathKind(lk.RemoteUDP)
+				} else {
+					lk.PathKind = ""
+				}
+				lk.Attempts = sanitizeLinkAttempts(lk.Attempts)
+				if lk.AttemptsAt < 0 || lk.AttemptsAt > nowUnix+maxClockSkewSeconds || len(lk.Attempts) == 0 {
+					lk.AttemptsAt = 0
+				}
+				if lk.Mode == "p2p" || lk.Mode == "relay" {
+					lk.RTTHistory = sanitizeRTTHistory(lk.RTTHistory)
+				} else {
+					lk.RTTHistory = nil
 				}
 				normalizedLinks[i] = lk
 			}

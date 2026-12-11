@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mindsu-suki/meshlink/internal/proto"
 
@@ -104,6 +105,12 @@ type peerLink struct {
 	lastPunchReq  time.Time
 	punching      bool
 	quicNotify    chan struct{}
+	// attempts is the candidate log of the last hole punch this side ran.
+	attempts   []proto.PathAttempt
+	attemptsAt time.Time
+	// rttHistory holds recent RTT samples of the active link, oldest first.
+	rttHistory    []int
+	rttHistoryFor string
 
 	relayOpMu sync.Mutex
 }
@@ -146,6 +153,7 @@ func (pl *peerLink) setQUIC(qc quic.Connection, rttMs int, remote string, stack 
 	pl.failCount = 0
 	pl.respFailCount = 0
 	pl.nextAttempt = time.Time{}
+	pl.resetRTTHistoryLocked("p2p")
 	close(pl.quicNotify)
 	pl.quicNotify = make(chan struct{})
 	pl.mu.Unlock()
@@ -246,6 +254,7 @@ func (pl *peerLink) setRelay(sess *yamux.Session, ws *websocket.Conn) {
 	pl.relaySess = sess
 	pl.relayWS = ws
 	pl.relaySince = time.Now()
+	pl.resetRTTHistoryLocked("relay")
 	pl.mu.Unlock()
 	if oldSess != nil && oldSess != sess {
 		_ = oldSess.Close()
@@ -285,11 +294,32 @@ func (pl *peerLink) setLiveRTT(mode string, ms int) bool {
 	if mode == "p2p" {
 		changed := pl.quicRTTMs != ms
 		pl.quicRTTMs = ms
+		pl.appendRTTLocked("p2p", ms)
 		return changed
 	}
 	changed := pl.relayRTTMs != ms
 	pl.relayRTTMs = ms
+	pl.appendRTTLocked("relay", ms)
 	return changed
+}
+
+const maxRTTHistory = 24
+
+// resetRTTHistoryLocked drops samples that belong to a previous link, because
+// direct and relayed samples describe different paths and must not be mixed.
+func (pl *peerLink) resetRTTHistoryLocked(mode string) {
+	pl.rttHistory = nil
+	pl.rttHistoryFor = mode
+}
+
+func (pl *peerLink) appendRTTLocked(mode string, ms int) {
+	if pl.rttHistoryFor != mode {
+		pl.resetRTTHistoryLocked(mode)
+	}
+	pl.rttHistory = append(pl.rttHistory, ms)
+	if len(pl.rttHistory) > maxRTTHistory {
+		pl.rttHistory = append([]int(nil), pl.rttHistory[len(pl.rttHistory)-maxRTTHistory:]...)
+	}
 }
 
 func (pl *peerLink) recordPunchFailure() (time.Duration, int) {
@@ -363,7 +393,7 @@ func (pl *peerLink) statusSnapshot() proto.LinkStatus {
 	} else if mode == "idle" && pl.punching {
 		mode = "connecting"
 	}
-	return proto.LinkStatus{
+	out := proto.LinkStatus{
 		PeerID:         pl.info.ID,
 		Mode:           mode,
 		RTTMs:          rtt,
@@ -371,6 +401,25 @@ func (pl *peerLink) statusSnapshot() proto.LinkStatus {
 		ConnectedSince: since,
 		UpdatedAt:      time.Now().Unix(),
 	}
+	if len(pl.attempts) > 0 {
+		out.Attempts = append([]proto.PathAttempt(nil), pl.attempts...)
+		if !pl.attemptsAt.IsZero() {
+			out.AttemptsAt = pl.attemptsAt.Unix()
+		}
+	}
+	if len(pl.rttHistory) > 0 && pl.rttHistoryFor == mode {
+		out.RTTHistory = append([]int(nil), pl.rttHistory...)
+	}
+	return out
+}
+
+// recordPunchAttempts stores the candidate log of the punch that just
+// finished, whether it succeeded or timed out.
+func (pl *peerLink) recordPunchAttempts(attempts []proto.PathAttempt) {
+	pl.mu.Lock()
+	pl.attempts = append([]proto.PathAttempt(nil), attempts...)
+	pl.attemptsAt = time.Now()
+	pl.mu.Unlock()
 }
 
 type desiredForward struct {
@@ -1893,7 +1942,37 @@ type punchCandidate struct {
 	stack    *udpStack
 	addr     *net.UDPAddr
 	label    string
+	kind     string
 	priority uint32
+}
+
+func punchAttemptKind(candidateType string) string {
+	switch candidateType {
+	case "host", "srflx", "learned":
+		return candidateType
+	default:
+		return "other"
+	}
+}
+
+func punchAttemptNetwork(addr *net.UDPAddr) string {
+	if addr != nil && addr.IP.To4() == nil {
+		return "udp6"
+	}
+	return "udp4"
+}
+
+func truncateAttemptError(err error) string {
+	if err == nil {
+		return ""
+	}
+	const maxRunes = 120
+	text := err.Error()
+	if utf8.RuneCountInString(text) > maxRunes {
+		runes := []rune(text)
+		text = string(runes[:maxRunes])
+	}
+	return text
 }
 
 func isGlobalIPv6Endpoint(raw string) bool {
@@ -1940,7 +2019,13 @@ func (a *peerApp) punchCandidates(msg proto.MeshMsg) []punchCandidate {
 		if label == "" {
 			label = "candidate"
 		}
-		out = append(out, punchCandidate{stack: stack, addr: addr, label: label + "/" + network, priority: priority})
+		out = append(out, punchCandidate{
+			stack:    stack,
+			addr:     addr,
+			label:    label + "/" + network,
+			kind:     punchAttemptKind(candidate.Type),
+			priority: priority,
+		})
 	}
 	for _, candidate := range msg.PeerCandidates {
 		appendCandidate(candidate)
@@ -2134,7 +2219,8 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 
 	start := time.Now()
 	log.Printf("[p2p] 开始向 %s (候选优先级竞速, %d 个候选) 打洞直连 (超时 %s)", peerName, len(candidates), a.opts.punchTimeout)
-	qc, connectedAddr, err := a.dialWithPunchCandidates(ctx, peerName, candidates, msg.Nonce, msg.PeerCert, punchCh)
+	qc, connectedAddr, attempts, err := a.dialWithPunchCandidates(ctx, peerName, candidates, msg.Nonce, msg.PeerCert, punchCh)
+	pl.recordPunchAttempts(attempts)
 	if err != nil {
 		d, failCount := pl.recordPunchFailure()
 		log.Printf("[p2p] 与 %s P2P 打洞超时 (%v)，自动预热 443 WSS 中转 (连续失败 %d 次，%s 后后台重试)", peerName, err, failCount, d)
@@ -2158,16 +2244,19 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 }
 
 func (a *peerApp) dialWithPunch(parentCtx context.Context, u *udpStack, peerName string, raddr *net.UDPAddr, nonce, peerCert string, punchCh <-chan proto.PunchEvent) (quic.Connection, *net.UDPAddr, error) {
-	return a.dialWithPunchCandidates(parentCtx, peerName, []punchCandidate{{stack: u, addr: raddr, label: "IPv4"}}, nonce, peerCert, punchCh)
+	conn, addr, _, err := a.dialWithPunchCandidates(parentCtx, peerName, []punchCandidate{{stack: u, addr: raddr, label: "IPv4", kind: "other"}}, nonce, peerCert, punchCh)
+	return conn, addr, err
 }
 
-func (a *peerApp) dialWithPunchCandidates(parentCtx context.Context, peerName string, candidates []punchCandidate, nonce, peerCert string, punchCh <-chan proto.PunchEvent) (quic.Connection, *net.UDPAddr, error) {
+// dialWithPunchCandidates races the candidates and returns the winning
+// connection together with a log of what happened to every candidate.
+func (a *peerApp) dialWithPunchCandidates(parentCtx context.Context, peerName string, candidates []punchCandidate, nonce, peerCert string, punchCh <-chan proto.PunchEvent) (quic.Connection, *net.UDPAddr, []proto.PathAttempt, error) {
 	ctx, cancel := context.WithTimeout(parentCtx, a.opts.punchTimeout)
 	defer cancel()
 
 	pkt := proto.MakePunchPacket(a.getAccountKey(), nonce)
 	if len(candidates) == 0 {
-		return nil, nil, errors.New("no UDP punch candidates")
+		return nil, nil, nil, errors.New("no UDP punch candidates")
 	}
 
 	type dialResult struct {
@@ -2179,29 +2268,98 @@ func (a *peerApp) dialWithPunchCandidates(parentCtx context.Context, peerName st
 	dialed := make(map[string]bool)
 	var dialedMu sync.Mutex
 	var dialWg sync.WaitGroup
+	// raceOver stops new dials once the race is decided, so no Add can race
+	// with the Wait in drainLateResults.
+	var raceOver bool
+
+	var attemptsMu sync.Mutex
+	attempts := make(map[string]*proto.PathAttempt, len(candidates)+8)
+	attemptOrder := make([]string, 0, len(candidates)+8)
+
+	// noteAttempt registers a candidate as skipped until its dial reports.
+	// Registering every candidate up front keeps candidates that were never
+	// launched visible in the log.
+	noteAttempt := func(dst *net.UDPAddr, kind string) *proto.PathAttempt {
+		if dst == nil {
+			return nil
+		}
+		key := dst.String()
+		attemptsMu.Lock()
+		defer attemptsMu.Unlock()
+		if at, ok := attempts[key]; ok {
+			return at
+		}
+		at := &proto.PathAttempt{
+			Kind:    punchAttemptKind(kind),
+			Network: punchAttemptNetwork(dst),
+			Addr:    key,
+			Result:  "skipped",
+		}
+		attempts[key] = at
+		attemptOrder = append(attemptOrder, key)
+		return at
+	}
+
+	finishAttempt := func(at *proto.PathAttempt, conn quic.Connection, err error) {
+		if at == nil {
+			return
+		}
+		attemptsMu.Lock()
+		defer attemptsMu.Unlock()
+		switch {
+		case err == nil && conn != nil:
+			at.Result = "ok"
+			at.Error = ""
+		case ctx.Err() == context.Canceled:
+			// Another candidate won the race, so this dial was cancelled
+			// before it could say anything about its own path.
+			at.Result = "skipped"
+			at.Error = ""
+		default:
+			at.Result = "failed"
+			at.Error = truncateAttemptError(err)
+		}
+	}
+
+	snapshotAttempts := func() []proto.PathAttempt {
+		attemptsMu.Lock()
+		defer attemptsMu.Unlock()
+		out := make([]proto.PathAttempt, 0, len(attemptOrder))
+		for _, key := range attemptOrder {
+			out = append(out, *attempts[key])
+		}
+		return out
+	}
+
+	for _, candidate := range candidates {
+		noteAttempt(candidate.addr, candidate.kind)
+	}
 
 	startDial := func(candidate punchCandidate, dst *net.UDPAddr) {
 		if candidate.stack == nil || dst == nil {
 			return
 		}
+		at := noteAttempt(dst, candidate.kind)
 		key := dst.String()
 		dialedMu.Lock()
-		if dialed[key] {
+		if raceOver || dialed[key] {
 			dialedMu.Unlock()
 			return
 		}
 		dialed[key] = true
+		dialWg.Add(1)
 		dialedMu.Unlock()
 
-		dialWg.Add(1)
 		go func(target *net.UDPAddr) {
 			defer dialWg.Done()
 			if candidate.stack.retiring.Load() {
+				finishAttempt(at, nil, net.ErrClosed)
 				resCh <- dialResult{addr: target, err: net.ErrClosed}
 				return
 			}
 			tlsCfg := proto.ClientTLSConfig(a.cert, peerCert)
 			conn, err := candidate.stack.tr.Dial(ctx, target, tlsCfg, defaultPeerQUICConfig())
+			finishAttempt(at, conn, err)
 			resCh <- dialResult{conn: conn, addr: target, err: err}
 		}(dst)
 	}
@@ -2283,32 +2441,57 @@ func (a *peerApp) dialWithPunchCandidates(parentCtx context.Context, peerName st
 							}
 						}
 					}(ev.Addr)
-					startDial(punchCandidate{stack: stack, addr: ev.Addr, label: "learned"}, ev.Addr)
+					startDial(punchCandidate{stack: stack, addr: ev.Addr, label: "learned", kind: "learned"}, ev.Addr)
 				}
 			}
 		}
 	}()
+
+	decideRace := func() {
+		dialedMu.Lock()
+		raceOver = true
+		dialedMu.Unlock()
+	}
+
+	// drainLateResults consumes results until every dial has reported, so no
+	// goroutine is left blocked on a full channel, and closes any connection
+	// that lost the race.
+	drainLateResults := func() {
+		done := make(chan struct{})
+		go func() {
+			dialWg.Wait()
+			close(done)
+		}()
+		for {
+			select {
+			case extra := <-resCh:
+				if extra.conn != nil {
+					_ = extra.conn.CloseWithError(0, "duplicate")
+				}
+			case <-done:
+				for {
+					select {
+					case extra := <-resCh:
+						if extra.conn != nil {
+							_ = extra.conn.CloseWithError(0, "duplicate")
+						}
+					default:
+						return
+					}
+				}
+			}
+		}
+	}
 
 	var lastErr error
 	for {
 		select {
 		case res := <-resCh:
 			if res.err == nil && res.conn != nil {
+				decideRace()
 				cancel()
-				go func() {
-					dialWg.Wait()
-					for {
-						select {
-						case extra := <-resCh:
-							if extra.conn != nil {
-								_ = extra.conn.CloseWithError(0, "duplicate")
-							}
-						default:
-							return
-						}
-					}
-				}()
-				return res.conn, res.addr, nil
+				go drainLateResults()
+				return res.conn, res.addr, snapshotAttempts(), nil
 			}
 			if res.err != nil {
 				lastErr = res.err
@@ -2317,7 +2500,18 @@ func (a *peerApp) dialWithPunchCandidates(parentCtx context.Context, peerName st
 			if lastErr == nil {
 				lastErr = ctx.Err()
 			}
-			return nil, nil, lastErr
+			decideRace()
+			// Let in-flight dials report so their outcome is not lost.
+			settled := make(chan struct{})
+			go func() {
+				drainLateResults()
+				close(settled)
+			}()
+			select {
+			case <-settled:
+			case <-time.After(150 * time.Millisecond):
+			}
+			return nil, nil, snapshotAttempts(), lastErr
 		}
 	}
 }

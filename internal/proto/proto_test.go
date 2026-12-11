@@ -323,3 +323,29 @@ func TestMuxPacketConnBuffersPoolAndSetToken(t *testing.T) {
 		t.Fatalf("unexpected dropped QUIC packets: %d", dropped)
 	}
 }
+
+func TestClassifyPathKind(t *testing.T) {
+	cases := []struct {
+		addr string
+		want string
+	}{
+		{"192.168.1.20:41001", "lan"},
+		{"10.1.2.3:5000", "lan"},
+		{"172.20.0.4:5000", "lan"},
+		{"169.254.10.1:5000", "lan"},
+		{"127.0.0.1:5000", "lan"},
+		{"203.0.113.10:41001", "public"},
+		{"8.8.8.8:53", "public"},
+		{"[2001:db8::10]:41001", "ipv6"},
+		{"2001:db8::10", "ipv6"},
+		{"[fe80::1]:5000", ""},
+		{"[fd00::1]:5000", ""},
+		{"not-an-address", ""},
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := ClassifyPathKind(c.addr); got != c.want {
+			t.Errorf("ClassifyPathKind(%q) = %q, want %q", c.addr, got, c.want)
+		}
+	}
+}

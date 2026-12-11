@@ -448,3 +448,212 @@ func TestLinkConnectedSinceTracking(t *testing.T) {
 		t.Fatalf("expected ConnectedSince=0 on idle, got %d", third.ConnectedSince)
 	}
 }
+
+func TestSanitizeLinkAttempts(t *testing.T) {
+	if got := sanitizeLinkAttempts(nil); got != nil {
+		t.Fatalf("nil input should stay nil, got %+v", got)
+	}
+
+	longErr := strings.Repeat("错", maxAttemptErrorRune+30)
+	in := []proto.PathAttempt{
+		{Kind: "host", Network: "udp4", Addr: "192.168.1.20:41001", Result: "ok"},
+		{Kind: "srflx", Network: "udp4", Addr: "203.0.113.10:41001", Result: "skipped"},
+		{Kind: "learned", Network: "udp6", Addr: "[2001:db8::10]:41001", Result: "failed", Error: longErr},
+		// Dropped: unknown kind, unknown network, unknown result, bad address.
+		{Kind: "prflx", Network: "udp4", Addr: "203.0.113.10:1", Result: "ok"},
+		{Kind: "host", Network: "tcp4", Addr: "192.168.1.20:1", Result: "ok"},
+		{Kind: "host", Network: "udp4", Addr: "192.168.1.20:1", Result: "maybe"},
+		{Kind: "host", Network: "udp4", Addr: "example.com:1234", Result: "ok"},
+		{Kind: "host", Network: "udp4", Addr: strings.Repeat("1", maxAttemptAddrLen+1), Result: "ok"},
+		// An error on a non-failed attempt is meaningless and must be cleared.
+		{Kind: "other", Network: "", Addr: "", Result: "ok", Error: "ignored"},
+	}
+	got := sanitizeLinkAttempts(in)
+	if len(got) != 4 {
+		t.Fatalf("expected 4 kept attempts, got %d: %+v", len(got), got)
+	}
+	if got[0].Kind != "host" || got[0].Result != "ok" {
+		t.Fatalf("first attempt altered: %+v", got[0])
+	}
+	if got[2].Kind != "learned" || got[2].Result != "failed" {
+		t.Fatalf("third attempt altered: %+v", got[2])
+	}
+	if n := len([]rune(got[2].Error)); n != maxAttemptErrorRune {
+		t.Fatalf("error should be truncated to %d runes, got %d", maxAttemptErrorRune, n)
+	}
+	if got[3].Kind != "other" || got[3].Error != "" {
+		t.Fatalf("error on a non-failed attempt should be cleared: %+v", got[3])
+	}
+
+	overLimit := make([]proto.PathAttempt, maxLinkAttempts+10)
+	for i := range overLimit {
+		overLimit[i] = proto.PathAttempt{Kind: "host", Network: "udp4", Addr: "192.168.1.20:1", Result: "skipped"}
+	}
+	if n := len(sanitizeLinkAttempts(overLimit)); n != maxLinkAttempts {
+		t.Fatalf("expected attempts capped at %d, got %d", maxLinkAttempts, n)
+	}
+	if got := sanitizeLinkAttempts([]proto.PathAttempt{{Kind: "bogus", Result: "ok"}}); got != nil {
+		t.Fatalf("all-invalid input should yield nil, got %+v", got)
+	}
+}
+
+func TestSanitizeRTTHistory(t *testing.T) {
+	if got := sanitizeRTTHistory(nil); got != nil {
+		t.Fatalf("nil input should stay nil, got %+v", got)
+	}
+	got := sanitizeRTTHistory([]int{0, -3, 12, 40, maxRTTHistoryMs + 1, 7})
+	want := []int{12, 40, 7}
+	if len(got) != len(want) {
+		t.Fatalf("got %v want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v want %v", got, want)
+		}
+	}
+	overLimit := make([]int, maxRTTHistorySamples+5)
+	for i := range overLimit {
+		overLimit[i] = i + 1
+	}
+	trimmed := sanitizeRTTHistory(overLimit)
+	if len(trimmed) != maxRTTHistorySamples {
+		t.Fatalf("expected %d samples, got %d", maxRTTHistorySamples, len(trimmed))
+	}
+	if trimmed[0] != 6 || trimmed[len(trimmed)-1] != maxRTTHistorySamples+5 {
+		t.Fatalf("expected the newest samples to be kept, got %v", trimmed)
+	}
+	if got := sanitizeRTTHistory([]int{0, -1, maxRTTHistoryMs + 1}); got != nil {
+		t.Fatalf("all-invalid input should yield nil, got %+v", got)
+	}
+}
+
+func TestStatusReportDerivesPathKindAndKeepsAttempts(t *testing.T) {
+	srv, _, base := newTestServer(t)
+	u, err := srv.store.AuthenticateUser("admin", "adminpass123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devA, tokA, _, err := srv.store.BindDevice(u.ID, "Home", "linux", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devB, _, _, err := srv.store.BindDevice(u.ID, "Office", "windows", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(base, "http") + "/api/mesh/ws"
+	wsA, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": {"Bearer " + tokA}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsA.Close()
+
+	linkFromA := func(peerID string, match func(proto.LinkStatus) bool) proto.LinkStatus {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			for _, p := range srv.buildPeersInfo(u.ID) {
+				if p.ID != devA.ID || p.ConnectedAt <= 0 {
+					continue
+				}
+				for _, lk := range p.Links {
+					if lk.PeerID == peerID && match(lk) {
+						return lk
+					}
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for link %s", peerID)
+		return proto.LinkStatus{}
+	}
+
+	report := func(lk proto.LinkStatus) {
+		t.Helper()
+		if err := wsA.WriteJSON(proto.MeshMsg{Type: "status_report", Links: []proto.LinkStatus{lk}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A private remote address is a LAN path, whatever the client claims.
+	report(proto.LinkStatus{
+		PeerID:     devB.ID,
+		Mode:       "p2p",
+		RTTMs:      3,
+		RemoteUDP:  "192.168.1.20:41001",
+		PathKind:   "public",
+		AttemptsAt: time.Now().Unix(),
+		Attempts: []proto.PathAttempt{
+			{Kind: "host", Network: "udp4", Addr: "192.168.1.20:41001", Result: "ok"},
+			{Kind: "srflx", Network: "udp4", Addr: "203.0.113.10:41001", Result: "skipped"},
+		},
+		RTTHistory: []int{3, 4, 3},
+	})
+	lan := linkFromA(devB.ID, func(lk proto.LinkStatus) bool {
+		return lk.Mode == "p2p" && len(lk.Attempts) == 2
+	})
+	if lan.PathKind != "lan" {
+		t.Fatalf("expected server-derived path kind lan, got %q", lan.PathKind)
+	}
+	if len(lan.Attempts) != 2 || lan.Attempts[0].Result != "ok" || lan.Attempts[1].Result != "skipped" {
+		t.Fatalf("unexpected attempts: %+v", lan.Attempts)
+	}
+	// Candidate path kinds are derived by the server as well, not taken from
+	// the client.
+	if lan.Attempts[0].PathKind != "lan" || lan.Attempts[1].PathKind != "public" {
+		t.Fatalf("expected server-derived attempt path kinds, got %+v", lan.Attempts)
+	}
+	if lan.AttemptsAt <= 0 {
+		t.Fatalf("expected attempts timestamp to be kept, got %d", lan.AttemptsAt)
+	}
+	if len(lan.RTTHistory) != 3 {
+		t.Fatalf("expected 3 RTT samples, got %v", lan.RTTHistory)
+	}
+
+	// A global IPv6 remote address is an IPv6 path.
+	report(proto.LinkStatus{PeerID: devB.ID, Mode: "p2p", RTTMs: 9, RemoteUDP: "[2001:db8::10]:41001"})
+	if got := linkFromA(devB.ID, func(lk proto.LinkStatus) bool { return lk.PathKind == "ipv6" }); got.PathKind != "ipv6" {
+		t.Fatalf("expected path kind ipv6, got %q", got.PathKind)
+	}
+
+	// A relay link has no direct path, but it keeps the punch records that
+	// explain why it fell back.
+	report(proto.LinkStatus{
+		PeerID:     devB.ID,
+		Mode:       "relay",
+		RTTMs:      48,
+		PathKind:   "lan",
+		AttemptsAt: time.Now().Unix(),
+		Attempts:   []proto.PathAttempt{{Kind: "host", Network: "udp4", Addr: "192.168.1.20:41001", Result: "ok"}},
+		RTTHistory: []int{48, 50},
+	})
+	relayed := linkFromA(devB.ID, func(lk proto.LinkStatus) bool { return lk.Mode == "relay" })
+	if relayed.PathKind != "" {
+		t.Fatalf("relay link should have no direct path kind, got %q", relayed.PathKind)
+	}
+	if len(relayed.Attempts) != 1 || relayed.AttemptsAt <= 0 {
+		t.Fatalf("relay link should keep its punch records: %+v", relayed)
+	}
+	if len(relayed.RTTHistory) != 2 {
+		t.Fatalf("relay link should keep its RTT history, got %v", relayed.RTTHistory)
+	}
+
+	// A future timestamp is not trustworthy, so it is dropped while the
+	// records themselves stay visible with an unknown time.
+	report(proto.LinkStatus{
+		PeerID:     devB.ID,
+		Mode:       "p2p",
+		RTTMs:      7,
+		RemoteUDP:  "203.0.113.10:41001",
+		AttemptsAt: time.Now().Add(time.Hour).Unix(),
+		Attempts:   []proto.PathAttempt{{Kind: "srflx", Network: "udp4", Addr: "203.0.113.10:41001", Result: "ok"}},
+	})
+	future := linkFromA(devB.ID, func(lk proto.LinkStatus) bool { return lk.Mode == "p2p" && lk.PathKind == "public" })
+	if future.PathKind != "public" {
+		t.Fatalf("expected path kind public, got %q", future.PathKind)
+	}
+	if future.AttemptsAt != 0 {
+		t.Fatalf("expected a future attempts timestamp to be dropped, got %d", future.AttemptsAt)
+	}
+}

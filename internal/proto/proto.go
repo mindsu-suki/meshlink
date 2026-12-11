@@ -77,6 +77,63 @@ type LinkStatus struct {
 	RemoteUDP      string `json:"remote_udp,omitempty"`
 	ConnectedSince int64  `json:"connected_since,omitempty"`
 	UpdatedAt      int64  `json:"updated_at"`
+	// PathKind names the candidate family that carries a P2P link. The relay
+	// server derives it from RemoteUDP with ClassifyPathKind so every client
+	// classifies the same way: "lan", "ipv6" or "public". It is empty for
+	// relay and idle links.
+	PathKind string `json:"path_kind,omitempty"`
+	// Attempts records the candidates tried during the last hole punch so the
+	// console can explain why a link ended up direct or relayed.
+	Attempts []PathAttempt `json:"attempts,omitempty"`
+	// AttemptsAt is when the last hole punch ran, in Unix seconds.
+	AttemptsAt int64 `json:"attempts_at,omitempty"`
+	// RTTHistory holds the most recent RTT samples of the active link, oldest
+	// first, in milliseconds. It starts over when the link switches between
+	// direct and relayed, because those are different paths.
+	RTTHistory []int `json:"rtt_history,omitempty"`
+}
+
+// PathAttempt is one candidate tried while establishing a direct link.
+type PathAttempt struct {
+	// Kind is "host" for an interface address, "srflx" for a STUN-reflected
+	// address, "learned" for a source address seen on a punch packet and
+	// "other" for anything a future client reports that this build cannot name.
+	Kind    string `json:"kind"`
+	Network string `json:"network,omitempty"`
+	Addr    string `json:"addr,omitempty"`
+	// PathKind is derived from Addr by the relay server with ClassifyPathKind,
+	// so the console never has to classify addresses itself.
+	PathKind string `json:"path_kind,omitempty"`
+	// Result is "ok", "failed" or "skipped". A candidate is skipped when the
+	// race ended before the dial could report, which is not a failure of that
+	// path.
+	Result string `json:"result"`
+	Error  string `json:"error,omitempty"`
+}
+
+// ClassifyPathKind names the address family that carries a direct link:
+// "lan" for a private IPv4 address, "ipv6" for a global unicast IPv6 address
+// and "public" for any other routable IPv4 address. It returns "" when the
+// address cannot be parsed.
+func ClassifyPathKind(addr string) string {
+	host := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		host = h
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return ""
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4.IsPrivate() || v4.IsLoopback() || v4.IsLinkLocalUnicast() {
+			return "lan"
+		}
+		return "public"
+	}
+	if ip.IsGlobalUnicast() && !ip.IsPrivate() {
+		return "ipv6"
+	}
+	return ""
 }
 
 type ActiveListener struct {
