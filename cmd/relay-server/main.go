@@ -44,6 +44,8 @@ type livePeer struct {
 	osName       string
 	arch         string
 	udpAddr      string
+	ipv6Addr     string
+	candidates   []proto.Candidate
 	natType      string
 	cert         string
 	stunReported bool
@@ -52,6 +54,40 @@ type livePeer struct {
 	linkSince    map[string]linkSinceEntry
 	listeners    []proto.ActiveListener
 	connectedAt  time.Time
+}
+
+const maxMeshCandidates = 32
+
+func cloneCandidates(in []proto.Candidate) []proto.Candidate {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]proto.Candidate, 0, min(len(in), maxMeshCandidates))
+	for _, candidate := range in {
+		if candidate.Addr == "" || len(candidate.Addr) > 128 || (candidate.Network != "udp4" && candidate.Network != "udp6") {
+			continue
+		}
+		if candidate.Type != "host" && candidate.Type != "srflx" {
+			continue
+		}
+		out = append(out, candidate)
+		if len(out) == maxMeshCandidates {
+			break
+		}
+	}
+	return out
+}
+
+func candidateListsEqual(a, b []proto.Candidate) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *livePeer) sendJSON(msg proto.MeshMsg) error {
@@ -267,6 +303,8 @@ func (s *appServer) buildPeersInfo(userID string) []proto.PeerInfo {
 				pi.Arch = lp.arch
 			}
 			pi.UDPAddr = lp.udpAddr
+			pi.IPv6Addr = lp.ipv6Addr
+			pi.Candidates = cloneCandidates(lp.candidates)
 			pi.NATType = lp.natType
 			pi.CertSHA256 = lp.cert
 			pi.Exposed = append([]proto.ExposedService(nil), lp.exposed...)
@@ -1325,18 +1363,33 @@ func (s *appServer) handleMeshWS(w http.ResponseWriter, r *http.Request) {
 
 		case "stun_update":
 			s.meshMu.Lock()
-			changed := !lp.stunReported || lp.udpAddr != msg.UDPAddr || lp.natType != msg.NATType || (msg.CertSHA256 != "" && lp.cert != msg.CertSHA256)
+			oldUDP := lp.udpAddr
+			oldIPv6 := lp.ipv6Addr
+			oldCandidates := append([]proto.Candidate(nil), lp.candidates...)
+			if msg.UDPAddrSet || msg.UDPAddr != "" {
+				lp.udpAddr = msg.UDPAddr
+			}
+			if msg.IPv6AddrSet {
+				lp.ipv6Addr = msg.IPv6Addr
+			}
+			if msg.CandidatesSet {
+				lp.candidates = cloneCandidates(msg.Candidates)
+			}
+			natChanged := msg.NATType != "" && lp.natType != msg.NATType
+			changed := !lp.stunReported || oldUDP != lp.udpAddr || oldIPv6 != lp.ipv6Addr || !candidateListsEqual(oldCandidates, lp.candidates) || natChanged || (msg.CertSHA256 != "" && lp.cert != msg.CertSHA256)
 			lp.stunReported = true
-			lp.udpAddr = msg.UDPAddr
 			if msg.NATType != "" {
 				lp.natType = msg.NATType
 			}
 			if msg.CertSHA256 != "" {
 				lp.cert = msg.CertSHA256
 			}
+			currentUDP := lp.udpAddr
+			currentIPv6 := lp.ipv6Addr
+			currentCandidates := len(lp.candidates)
 			s.meshMu.Unlock()
 			if changed {
-				log.Printf("[mesh-stun] user=%s device=%s udp=%s nat=%s", user.Username, dev.Name, msg.UDPAddr, msg.NATType)
+				log.Printf("[mesh-stun] user=%s device=%s udp=%s ipv6=%s candidates=%d nat=%s", user.Username, dev.Name, currentUDP, currentIPv6, currentCandidates, msg.NATType)
 				s.broadcastMeshState(user.ID)
 			}
 
@@ -1410,11 +1463,16 @@ func (s *appServer) handleMeshWS(w http.ResponseWriter, r *http.Request) {
 			}
 			s.meshMu.RLock()
 			target := s.peers[user.ID][msg.TargetDeviceID]
-			var selfUDP, selfCert, tgtUDP, tgtCert string
+			var selfUDP, selfIPv6, selfCert, tgtUDP, tgtIPv6, tgtCert string
+			var selfCandidates, tgtCandidates []proto.Candidate
 			if target != nil {
 				selfUDP = lp.udpAddr
+				selfIPv6 = lp.ipv6Addr
+				selfCandidates = cloneCandidates(lp.candidates)
 				selfCert = lp.cert
 				tgtUDP = target.udpAddr
+				tgtIPv6 = target.ipv6Addr
+				tgtCandidates = cloneCandidates(target.candidates)
 				tgtCert = target.cert
 			}
 			s.meshMu.RUnlock()
@@ -1429,20 +1487,24 @@ func (s *appServer) handleMeshWS(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[mesh-punch] user=%s nonce=%s %s(%s) <-> %s(%s) init=%s",
 				user.Username, nonce, dev.ID, selfUDP, target.deviceID, tgtUDP, initiator)
 			_ = lp.sendJSON(proto.MeshMsg{
-				Type:         "punch_go",
-				PeerDeviceID: target.deviceID,
-				PeerUDPAddr:  tgtUDP,
-				PeerCert:     tgtCert,
-				Nonce:        nonce,
-				InitiatorID:  initiator,
+				Type:           "punch_go",
+				PeerDeviceID:   target.deviceID,
+				PeerUDPAddr:    tgtUDP,
+				PeerIPv6Addr:   tgtIPv6,
+				PeerCandidates: tgtCandidates,
+				PeerCert:       tgtCert,
+				Nonce:          nonce,
+				InitiatorID:    initiator,
 			})
 			_ = target.sendJSON(proto.MeshMsg{
-				Type:         "punch_go",
-				PeerDeviceID: dev.ID,
-				PeerUDPAddr:  selfUDP,
-				PeerCert:     selfCert,
-				Nonce:        nonce,
-				InitiatorID:  initiator,
+				Type:           "punch_go",
+				PeerDeviceID:   dev.ID,
+				PeerUDPAddr:    selfUDP,
+				PeerIPv6Addr:   selfIPv6,
+				PeerCandidates: selfCandidates,
+				PeerCert:       selfCert,
+				Nonce:          nonce,
+				InitiatorID:    initiator,
 			})
 
 		case "relay_open":

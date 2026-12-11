@@ -36,6 +36,7 @@ type PeerSnapshot struct {
 	Mode           string `json:"mode"`
 	RTTMs          int    `json:"rtt_ms"`
 	RemoteUDP      string `json:"remote_udp,omitempty"`
+	RemoteIPv6     string `json:"remote_ipv6,omitempty"`
 	ConnectedSince int64  `json:"connected_since,omitempty"`
 }
 
@@ -59,6 +60,7 @@ type AppSnapshot struct {
 	Username   string          `json:"username,omitempty"`
 	NATType    string          `json:"nat_type,omitempty"`
 	LocalUDP   string          `json:"local_udp,omitempty"`
+	LocalIPv6  string          `json:"local_ipv6,omitempty"`
 	Peers      []PeerSnapshot  `json:"peers"`
 	Entries    []EntrySnapshot `json:"entries"`
 }
@@ -72,6 +74,7 @@ func (a *peerApp) Snapshot() AppSnapshot {
 	selfName := a.selfName
 	natType := a.natType
 	localUDP := a.localUDP
+	localIPv6 := a.localUDP6
 	peers := make([]PeerSnapshot, 0, len(a.peers))
 	peerMap := make(map[string]PeerSnapshot, len(a.peers))
 	for id, pl := range a.peers {
@@ -88,6 +91,7 @@ func (a *peerApp) Snapshot() AppSnapshot {
 			Mode:           st.Mode,
 			RTTMs:          st.RTTMs,
 			RemoteUDP:      st.RemoteUDP,
+			RemoteIPv6:     info.IPv6Addr,
 			ConnectedSince: st.ConnectedSince,
 		}
 		peers = append(peers, ps)
@@ -143,6 +147,7 @@ func (a *peerApp) Snapshot() AppSnapshot {
 		Username:   a.cfg.Username,
 		NATType:    natType,
 		LocalUDP:   localUDP,
+		LocalIPv6:  localIPv6,
 		Peers:      peers,
 		Entries:    entries,
 	}

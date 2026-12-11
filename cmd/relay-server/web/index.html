@@ -2038,7 +2038,8 @@ tbody tr.selected { background: var(--relay-tint); }
           </div>
         </td>
         <td>
-          <div class="mono num" style="font-size:12.5px;">${esc(d.online ? (d.udp_addr || '探测中') : (d.last_ip || '-'))}</div>
+          <div class="mono num" style="font-size:12.5px;">${esc(d.online ? (d.udp_addr || (d.ipv6_addr ? 'IPv6 已探测' : '探测中')) : (d.last_ip || '-'))}</div>
+          ${d.online && d.ipv6_addr ? `<div class="mono num faint" style="font-size:11.5px;margin-top:3px;" title="IPv6 直连候选">IPv6 ${esc(d.ipv6_addr)}</div>` : ''}
           <div style="margin-top:4px;">${d.online ? natTag(d.nat_type) : '<span class="tag">离线</span>'}</div>
         </td>
         <td><div class="inline-tags">${linkTags}</div></td>
@@ -2153,7 +2154,7 @@ tbody tr.selected { background: var(--relay-tint); }
       </div>
 
       <div class="kv-list">
-        <div class="kv-item"><label>公网 UDP</label><div class="mono num">${esc(d.online ? (d.udp_addr || '探测中') : '-')}</div></div>
+        <div class="kv-item"><label>公网 UDP</label><div class="mono num">${esc(d.online ? (d.udp_addr || (d.ipv6_addr ? 'IPv6 已探测' : '探测中')) : '-')}</div>${d.online && d.ipv6_addr ? `<div class="mono num faint" style="margin-top:4px;">IPv6 ${esc(d.ipv6_addr)}</div>` : ''}</div>
         <div class="kv-item"><label>NAT 类型</label><div>${d.online ? natTag(d.nat_type) : '<span class="tag">离线</span>'}</div></div>
         <div class="kv-item"><label>设备 ID</label><div class="mono">${esc(d.id)}</div></div>
         <div class="kv-item"><label>最近来源 IP</label><div class="mono num">${esc(d.last_ip || '-')}</div></div>

@@ -461,10 +461,12 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
         val user = stateObj.optString("username", "")
         val server = stateObj.optString("server", "")
         val nat = stateObj.optString("nat_type", "")
+        val localIpv6 = stateObj.optString("local_ipv6", "")
         if (server.isNotBlank()) {
             val parts = mutableListOf<String>()
             if (user.isNotBlank()) parts.add("账号: $user")
             if (nat.isNotBlank()) parts.add("NAT: $nat")
+            if (localIpv6.isNotBlank()) parts.add("IPv6 直连候选")
             parts.add(server)
             tvAccountMeta.text = parts.joinToString(" · ")
         }
@@ -588,6 +590,7 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
             val mode = p.optString("mode", "idle")
             val rtt = p.optInt("rtt_ms", 0)
             val since = p.optLong("connected_since", 0L)
+            val remoteIpv6 = p.optString("remote_ipv6", "")
 
             view.findViewById<TextView>(R.id.tvPeerName).text = name
             val subParts = mutableListOf<String>()
@@ -600,6 +603,7 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
             } else if (!online) {
                 subParts.add("离线")
             }
+            if (online && remoteIpv6.isNotBlank()) subParts.add("IPv6")
             view.findViewById<TextView>(R.id.tvPeerSub).text = subParts.joinToString(" · ")
 
             val tvMode = view.findViewById<TextView>(R.id.tvPeerMode)

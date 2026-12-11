@@ -103,6 +103,7 @@ type stateDTO struct {
 	Username   string               `json:"username"`
 	NATType    string               `json:"nat_type"`
 	LocalUDP   string               `json:"local_udp"`
+	LocalIPv6  string               `json:"local_ipv6"`
 	Peers      []peer.PeerSnapshot  `json:"peers"`
 	Entries    []peer.EntrySnapshot `json:"entries"`
 	Logs       []string             `json:"logs"`
@@ -424,6 +425,7 @@ func GetStateJSON() string {
 		dto.Username = snap.Username
 		dto.NATType = snap.NATType
 		dto.LocalUDP = snap.LocalUDP
+		dto.LocalIPv6 = snap.LocalIPv6
 		dto.Peers = snap.Peers
 		dto.Entries = snap.Entries
 		if running {

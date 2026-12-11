@@ -51,15 +51,17 @@ var DefaultSTUNServers = []string{
 
 // Legacy v1 SignalMsg kept for transition compatibility.
 type SignalMsg struct {
-	Type        string `json:"type"`
-	Role        string `json:"role,omitempty"`
-	UDPAddr     string `json:"udp_addr,omitempty"`
-	CertSHA256  string `json:"cert_sha256,omitempty"`
-	PeerOnline  bool   `json:"peer_online,omitempty"`
-	PeerUDPAddr string `json:"peer_udp_addr,omitempty"`
-	PeerCert    string `json:"peer_cert,omitempty"`
-	Nonce       string `json:"nonce,omitempty"`
-	TS          int64  `json:"ts,omitempty"`
+	Type         string `json:"type"`
+	Role         string `json:"role,omitempty"`
+	UDPAddr      string `json:"udp_addr,omitempty"`
+	IPv6Addr     string `json:"ipv6_addr,omitempty"`
+	CertSHA256   string `json:"cert_sha256,omitempty"`
+	PeerOnline   bool   `json:"peer_online,omitempty"`
+	PeerUDPAddr  string `json:"peer_udp_addr,omitempty"`
+	PeerIPv6Addr string `json:"peer_ipv6_addr,omitempty"`
+	PeerCert     string `json:"peer_cert,omitempty"`
+	Nonce        string `json:"nonce,omitempty"`
+	TS           int64  `json:"ts,omitempty"`
 }
 
 // v2 Mesh protocol structures.
@@ -96,6 +98,16 @@ type ForwardRuleDTO struct {
 	Enabled        bool   `json:"enabled"`
 }
 
+// Candidate is an authenticated signaling hint for a UDP/QUIC path. Host
+// candidates are local interface addresses, while srflx candidates are the
+// addresses learned from STUN.
+type Candidate struct {
+	Type     string `json:"type"`
+	Network  string `json:"network"`
+	Addr     string `json:"addr"`
+	Priority uint32 `json:"priority"`
+}
+
 type PeerInfo struct {
 	ID          string           `json:"id"`
 	Name        string           `json:"name"`
@@ -104,6 +116,8 @@ type PeerInfo struct {
 	Online      bool             `json:"online"`
 	ConnectedAt int64            `json:"connected_at,omitempty"`
 	UDPAddr     string           `json:"udp_addr,omitempty"`
+	IPv6Addr    string           `json:"ipv6_addr,omitempty"`
+	Candidates  []Candidate      `json:"candidates,omitempty"`
 	NATType     string           `json:"nat_type,omitempty"`
 	CertSHA256  string           `json:"cert_sha256,omitempty"`
 	AutoMap     bool             `json:"auto_map"`
@@ -120,6 +134,11 @@ type MeshMsg struct {
 	OS             string           `json:"os,omitempty"`
 	Arch           string           `json:"arch,omitempty"`
 	UDPAddr        string           `json:"udp_addr,omitempty"`
+	UDPAddrSet     bool             `json:"udp_addr_set,omitempty"`
+	IPv6Addr       string           `json:"ipv6_addr,omitempty"`
+	IPv6AddrSet    bool             `json:"ipv6_addr_set,omitempty"`
+	Candidates     []Candidate      `json:"candidates,omitempty"`
+	CandidatesSet  bool             `json:"candidates_set,omitempty"`
 	NATType        string           `json:"nat_type,omitempty"`
 	CertSHA256     string           `json:"cert_sha256,omitempty"`
 	Exposed        []ExposedService `json:"exposed,omitempty"`
@@ -129,6 +148,8 @@ type MeshMsg struct {
 	FromDeviceID   string           `json:"from_device_id,omitempty"`
 	PeerDeviceID   string           `json:"peer_device_id,omitempty"`
 	PeerUDPAddr    string           `json:"peer_udp_addr,omitempty"`
+	PeerIPv6Addr   string           `json:"peer_ipv6_addr,omitempty"`
+	PeerCandidates []Candidate      `json:"peer_candidates,omitempty"`
 	PeerCert       string           `json:"peer_cert,omitempty"`
 	InitiatorID    string           `json:"initiator_id,omitempty"`
 	Nonce          string           `json:"nonce,omitempty"`
@@ -572,15 +593,26 @@ func isSTUNPacket(b []byte) bool {
 }
 
 func (m *MuxPacketConn) DiscoverPublicUDP(servers []string, timeout time.Duration) (string, error) {
+	return m.discoverPublicUDPNetwork("udp4", servers, timeout)
+}
+
+// DiscoverPublicUDP6 probes the public IPv6 mapping of an IPv6 UDP socket.
+// An IPv6 socket is kept separate from the IPv4 socket so a failed IPv6 route
+// never changes or disrupts the established IPv4 path.
+func (m *MuxPacketConn) DiscoverPublicUDP6(servers []string, timeout time.Duration) (string, error) {
+	return m.discoverPublicUDPNetwork("udp6", servers, timeout)
+}
+
+func (m *MuxPacketConn) discoverPublicUDPNetwork(network string, servers []string, timeout time.Duration) (string, error) {
 	if len(servers) > 0 {
-		mapped, _, err := m.querySTUNBatch(servers, timeout, false)
+		mapped, _, err := m.querySTUNBatchNetwork(network, servers, timeout, false)
 		return mapped, err
 	}
-	mapped, _, err := m.querySTUNBatch(DomesticSTUNServers, timeout, false)
+	mapped, _, err := m.querySTUNBatchNetwork(network, DomesticSTUNServers, timeout, false)
 	if err == nil {
 		return mapped, nil
 	}
-	fallbackMapped, _, fallbackErr := m.querySTUNBatch(FallbackSTUNServers, timeout, false)
+	fallbackMapped, _, fallbackErr := m.querySTUNBatchNetwork(network, FallbackSTUNServers, timeout, false)
 	if fallbackErr == nil {
 		return fallbackMapped, nil
 	}
@@ -588,14 +620,23 @@ func (m *MuxPacketConn) DiscoverPublicUDP(servers []string, timeout time.Duratio
 }
 
 func (m *MuxPacketConn) ProbeNATMapping(servers []string, timeout time.Duration) (string, string, error) {
+	return m.probeNATMappingNetwork("udp4", servers, timeout)
+}
+
+// ProbeNATMapping6 is the IPv6 counterpart of ProbeNATMapping.
+func (m *MuxPacketConn) ProbeNATMapping6(servers []string, timeout time.Duration) (string, string, error) {
+	return m.probeNATMappingNetwork("udp6", servers, timeout)
+}
+
+func (m *MuxPacketConn) probeNATMappingNetwork(network string, servers []string, timeout time.Duration) (string, string, error) {
 	if len(servers) > 0 {
-		return m.querySTUNBatch(servers, timeout, true)
+		return m.querySTUNBatchNetwork(network, servers, timeout, true)
 	}
-	mapped, summary, err := m.querySTUNBatch(DomesticSTUNServers, timeout, true)
+	mapped, summary, err := m.querySTUNBatchNetwork(network, DomesticSTUNServers, timeout, true)
 	if err == nil {
 		return mapped, summary, nil
 	}
-	fallbackMapped, fallbackSummary, fallbackErr := m.querySTUNBatch(FallbackSTUNServers, timeout, true)
+	fallbackMapped, fallbackSummary, fallbackErr := m.querySTUNBatchNetwork(network, FallbackSTUNServers, timeout, true)
 	if fallbackErr == nil {
 		return fallbackMapped, "海外兜底/" + fallbackSummary, nil
 	}
@@ -603,6 +644,10 @@ func (m *MuxPacketConn) ProbeNATMapping(servers []string, timeout time.Duration)
 }
 
 func (m *MuxPacketConn) querySTUNBatch(servers []string, timeout time.Duration, collectMultiple bool) (string, string, error) {
+	return m.querySTUNBatchNetwork("udp4", servers, timeout, collectMultiple)
+}
+
+func (m *MuxPacketConn) querySTUNBatchNetwork(network string, servers []string, timeout time.Duration, collectMultiple bool) (string, string, error) {
 	m.stunMu.Lock()
 	defer m.stunMu.Unlock()
 
@@ -620,7 +665,7 @@ drained:
 	var lastErr error
 
 	for _, srv := range servers {
-		raddr, err := net.ResolveUDPAddr("udp4", srv)
+		raddr, err := net.ResolveUDPAddr(network, srv)
 		if err != nil {
 			lastErr = err
 			continue
@@ -746,19 +791,39 @@ func parseSTUNResponse(b []byte) (string, error) {
 			break
 		}
 		val := b[pos : pos+attrLen]
-		if attrType == 0x0020 && len(val) >= 8 && val[1] == 0x01 {
+		if attrType == 0x0020 && len(val) >= 4 {
 			port := binary.BigEndian.Uint16(val[2:4]) ^ 0x2112
-			ip := make(net.IP, 4)
-			magic := []byte{0x21, 0x12, 0xa4, 0x42}
-			for i := 0; i < 4; i++ {
-				ip[i] = val[4+i] ^ magic[i]
+			if val[1] == 0x01 && len(val) >= 8 {
+				ip := make(net.IP, net.IPv4len)
+				magic := []byte{0x21, 0x12, 0xa4, 0x42}
+				for i := 0; i < net.IPv4len; i++ {
+					ip[i] = val[4+i] ^ magic[i]
+				}
+				return net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)), nil
 			}
-			return fmt.Sprintf("%s:%d", ip.String(), port), nil
+			if val[1] == 0x02 && len(val) >= 20 {
+				ip := make(net.IP, net.IPv6len)
+				magic := []byte{0x21, 0x12, 0xa4, 0x42}
+				txID := b[8:20]
+				for i := 0; i < len(ip); i++ {
+					var mask byte
+					if i < len(magic) {
+						mask = magic[i]
+					} else {
+						mask = txID[i-len(magic)]
+					}
+					ip[i] = val[4+i] ^ mask
+				}
+				return net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)), nil
+			}
 		}
 		if attrType == 0x0001 && len(val) >= 8 && val[1] == 0x01 {
 			port := binary.BigEndian.Uint16(val[2:4])
 			ip := net.IPv4(val[4], val[5], val[6], val[7])
-			fallback = fmt.Sprintf("%s:%d", ip.String(), port)
+			fallback = net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port))
+		} else if attrType == 0x0001 && len(val) >= 20 && val[1] == 0x02 {
+			port := binary.BigEndian.Uint16(val[2:4])
+			fallback = net.JoinHostPort(net.IP(val[4:20]).String(), fmt.Sprintf("%d", port))
 		}
 		pad := (4 - (attrLen % 4)) % 4
 		pos += attrLen + pad

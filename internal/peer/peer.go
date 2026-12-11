@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -399,28 +400,33 @@ type peerApp struct {
 
 	udpMu  sync.RWMutex
 	udp    *udpStack
+	udp6   *udpStack
 	runCtx context.Context
 
 	rebindMu   sync.Mutex
 	lastRebind time.Time
 
-	stunMu        sync.Mutex
-	lastMapped    string
-	lastSTUNStack *udpStack
+	stunMu         sync.Mutex
+	lastMapped     string
+	lastSTUNStack  *udpStack
+	lastMapped6    string
+	lastSTUNStack6 *udpStack
 
 	ctrlMu sync.Mutex
 	ctrlWS *websocket.Conn
 
-	meshMu     sync.RWMutex
-	selfName   string
-	autoMap    bool
-	accountKey string
-	stunDone   bool
-	localUDP   string
-	natType    string
-	peers      map[string]*peerLink
-	certToPeer map[string]string
-	rules      []proto.ForwardRuleDTO
+	meshMu          sync.RWMutex
+	selfName        string
+	autoMap         bool
+	accountKey      string
+	stunDone        bool
+	localUDP        string
+	localUDP6       string
+	localCandidates []proto.Candidate
+	natType         string
+	peers           map[string]*peerLink
+	certToPeer      map[string]string
+	rules           []proto.ForwardRuleDTO
 
 	listenMu      sync.Mutex
 	listeners     map[string]*activeListenerHandle // localAddr -> handle
@@ -482,19 +488,33 @@ func newPeerApp(cfg *PeerConfig, opts peerOptions) (*peerApp, error) {
 	}
 
 	if !opts.disableUDP {
-		u, err := app.createUDPStack()
+		u, err := app.createUDPStack("udp4")
 		if err != nil {
 			return nil, err
 		}
 		app.udp = u
+		// Binding IPv6 is opportunistic; STUN decides whether this address is
+		// actually routable and therefore safe to advertise to other devices.
+		if u6, err6 := app.createUDPStack("udp6"); err6 == nil {
+			app.udp6 = u6
+		} else {
+			log.Printf("[ipv6] UDP/QUIC IPv6 不可用，将只使用 IPv4: %v", err6)
+		}
 	}
 	return app, nil
 }
 
-func (a *peerApp) createUDPStack() (*udpStack, error) {
-	rawUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+func (a *peerApp) createUDPStack(network string) (*udpStack, error) {
+	var listenAddr *net.UDPAddr
+	if network == "udp6" {
+		listenAddr = &net.UDPAddr{IP: net.IPv6zero, Port: 0}
+	} else {
+		network = "udp4"
+		listenAddr = &net.UDPAddr{IP: net.IPv4zero, Port: 0}
+	}
+	rawUDP, err := net.ListenUDP(network, listenAddr)
 	if err != nil {
-		return nil, fmt.Errorf("listen udp: %w", err)
+		return nil, fmt.Errorf("listen %s: %w", network, err)
 	}
 	_ = rawUDP.SetReadBuffer(4 * 1024 * 1024)
 	_ = rawUDP.SetWriteBuffer(4 * 1024 * 1024)
@@ -532,6 +552,13 @@ func (a *peerApp) getUDP() *udpStack {
 	return u
 }
 
+func (a *peerApp) getUDP6() *udpStack {
+	a.udpMu.RLock()
+	u := a.udp6
+	a.udpMu.RUnlock()
+	return u
+}
+
 func (a *peerApp) isClosed() bool {
 	select {
 	case <-a.closedCh:
@@ -561,9 +588,13 @@ func (a *peerApp) rebindUDP(ctx context.Context, respectCooldown bool) (string, 
 		}
 	}
 
-	newStack, err := a.createUDPStack()
+	newStack, err := a.createUDPStack("udp4")
 	if err != nil {
 		return "", "", false, err
+	}
+	newStack6, err6 := a.createUDPStack("udp6")
+	if err6 != nil {
+		log.Printf("[ipv6] 重建 IPv6 UDP 端口失败，将保留 IPv4: %v", err6)
 	}
 
 	a.udpMu.Lock()
@@ -577,11 +608,17 @@ func (a *peerApp) rebindUDP(ctx context.Context, respectCooldown bool) (string, 
 		baseCtx = ctx
 	}
 	oldStack := a.udp
+	oldStack6 := a.udp6
 	if oldStack != nil {
 		oldStack.retiring.Store(true)
 	}
+	if oldStack6 != nil {
+		oldStack6.retiring.Store(true)
+	}
 	a.startUDPStackLocked(baseCtx, newStack)
+	a.startUDPStackLocked(baseCtx, newStack6)
 	a.udp = newStack
+	a.udp6 = newStack6
 	a.udpMu.Unlock()
 
 	a.lastRebind = time.Now()
@@ -595,6 +632,11 @@ func (a *peerApp) rebindUDP(ctx context.Context, respectCooldown bool) (string, 
 	}
 	if oldStack != nil {
 		oldStack.close()
+	}
+	if oldStack6 != nil {
+		oldStack6.close()
+	}
+	if oldStack != nil || oldStack6 != nil {
 		a.meshMu.RLock()
 		oldPeers := make([]*peerLink, 0, len(a.peers))
 		for _, pl := range a.peers {
@@ -602,7 +644,12 @@ func (a *peerApp) rebindUDP(ctx context.Context, respectCooldown bool) (string, 
 		}
 		a.meshMu.RUnlock()
 		for _, pl := range oldPeers {
-			pl.clearQUICForStack(oldStack, "udp stack replaced")
+			if oldStack != nil {
+				pl.clearQUICForStack(oldStack, "udp stack replaced")
+			}
+			if oldStack6 != nil {
+				pl.clearQUICForStack(oldStack6, "udp6 stack replaced")
+			}
 		}
 	}
 	return oldAddr, newAddr, true, nil
@@ -618,8 +665,12 @@ func (a *peerApp) maybeRebindUDP(ctx context.Context, peerID string, failCount i
 		return
 	}
 	log.Printf("[p2p] 连续 %d 次打洞失败，自动重建本地 UDP 端口 (%s -> %s) 突破旧五元组黑洞", failCount, oldLocal, newLocal)
-	mapped, _, err := a.probeAndReportSTUN(true, true)
-	if err != nil || mapped == "" {
+	mapped4, _, err4 := a.probeAndReportSTUN(true, true)
+	mapped6, _, err6 := a.probeAndReportSTUN6(true, true)
+	if err4 != nil && err6 != nil {
+		return
+	}
+	if mapped4 == "" && mapped6 == "" {
 		return
 	}
 	if retryImmediate && peerID != "" {
@@ -643,7 +694,7 @@ func (a *peerApp) maybeRebindUDP(ctx context.Context, peerID string, failCount i
 func (a *peerApp) adoptQUIC(u *udpStack, pl *peerLink, qc quic.Connection, rttMs int, remote string) bool {
 	a.rebindMu.Lock()
 	defer a.rebindMu.Unlock()
-	if u == nil || u.retiring.Load() || a.getUDP() != u || a.isClosed() {
+	if u == nil || u.retiring.Load() || (a.getUDP() != u && a.getUDP6() != u) || a.isClosed() {
 		return false
 	}
 	pl.setQUIC(qc, rttMs, remote, u)
@@ -676,9 +727,14 @@ func (a *peerApp) Close() {
 
 		a.udpMu.Lock()
 		u := a.udp
+		u6 := a.udp6
 		a.udp = nil
+		a.udp6 = nil
 		a.udpMu.Unlock()
 		u.close()
+		if u6 != u {
+			u6.close()
+		}
 	})
 }
 
@@ -712,6 +768,9 @@ func (a *peerApp) Run(ctx context.Context) error {
 	if a.udp != nil {
 		a.startUDPStackLocked(ctx, a.udp)
 	}
+	if a.udp6 != nil {
+		a.startUDPStackLocked(ctx, a.udp6)
+	}
 	a.udpMu.Unlock()
 	go a.statusReportLoop(ctx)
 
@@ -743,8 +802,22 @@ func (a *peerApp) dispatchPunchEvents(ctx context.Context, u *udpStack) {
 }
 
 func (a *peerApp) registerPunchChan(u *udpStack, nonce string) (chan proto.PunchEvent, func()) {
+	return a.registerPunchChans(nonce, u)
+}
+
+func (a *peerApp) registerPunchChans(nonce string, stacks ...*udpStack) (chan proto.PunchEvent, func()) {
 	ch := make(chan proto.PunchEvent, 16)
-	u.muxConn.AddPunchNonce(nonce, 90*time.Second)
+	seen := make(map[*udpStack]struct{}, len(stacks))
+	for _, u := range stacks {
+		if u == nil {
+			continue
+		}
+		if _, ok := seen[u]; ok {
+			continue
+		}
+		seen[u] = struct{}{}
+		u.muxConn.AddPunchNonce(nonce, 90*time.Second)
+	}
 	a.punchMu.Lock()
 	a.punchChans[nonce] = ch
 	a.punchMu.Unlock()
@@ -754,7 +827,9 @@ func (a *peerApp) registerPunchChan(u *udpStack, nonce string) (chan proto.Punch
 			delete(a.punchChans, nonce)
 		}
 		a.punchMu.Unlock()
-		u.muxConn.RemovePunchNonce(nonce)
+		for u := range seen {
+			u.muxConn.RemovePunchNonce(nonce)
+		}
 	}
 }
 
@@ -1060,12 +1135,17 @@ func (a *peerApp) runSTUNLoop(stopCh <-chan struct{}) {
 		a.meshMu.Lock()
 		a.stunDone = true
 		a.localUDP = ""
+		a.localUDP6 = ""
+		a.localCandidates = nil
 		a.natType = "UDP已禁用"
 		a.meshMu.Unlock()
 		_ = a.sendControl(proto.MeshMsg{
-			Type:       "stun_update",
-			NATType:    "UDP已禁用",
-			CertSHA256: a.certHex,
+			Type:          "stun_update",
+			UDPAddrSet:    true,
+			IPv6AddrSet:   true,
+			CandidatesSet: true,
+			NATType:       "UDP已禁用",
+			CertSHA256:    a.certHex,
 		})
 		return
 	}
@@ -1073,10 +1153,16 @@ func (a *peerApp) runSTUNLoop(stopCh <-chan struct{}) {
 	first := true
 	report := func() {
 		_, changed, err := a.probeAndReportSTUN(first, first)
-		first = false
 		if err == nil && changed {
 			a.triggerInitialPunches()
 		}
+		if u6 := a.getUDP6(); u6 != nil {
+			_, changed6, err6 := a.probeAndReportSTUN6(first, first)
+			if err6 == nil && changed6 {
+				a.triggerInitialPunches()
+			}
+		}
+		first = false
 	}
 
 	report()
@@ -1120,13 +1206,14 @@ func (a *peerApp) probeAndReportSTUN(forceProbeNAT, alwaysReport bool) (string, 
 		a.localUDP = ""
 		a.natType = "UDP受限"
 		a.meshMu.Unlock()
+		report := false
 		if alwaysReport || prev != "" || stackChanged {
 			log.Printf("[stun] 探测失败(将自动走 443 WSS 中转): %v", err)
 			a.lastMapped = ""
 			a.lastSTUNStack = u
-			_ = a.sendControl(proto.MeshMsg{Type: "stun_update", NATType: "UDP受限", CertSHA256: a.certHex})
+			report = true
 		}
-		return "", false, err
+		return "", a.reportCandidates(report), err
 	}
 
 	prev := a.lastMapped
@@ -1148,15 +1235,263 @@ func (a *peerApp) probeAndReportSTUN(forceProbeNAT, alwaysReport bool) (string, 
 
 	a.lastMapped = mapped
 	a.lastSTUNStack = u
-	if changed {
-		_ = a.sendControl(proto.MeshMsg{
-			Type:       "stun_update",
-			UDPAddr:    mapped,
-			NATType:    nat,
-			CertSHA256: a.certHex,
-		})
-	}
+	candidateChanged := a.reportCandidates(changed)
+	changed = changed || candidateChanged
 	return mapped, changed, nil
+}
+
+func (a *peerApp) probeAndReportSTUN6(forceProbeNAT, alwaysReport bool) (string, bool, error) {
+	a.stunMu.Lock()
+	defer a.stunMu.Unlock()
+
+	u := a.getUDP6()
+	if a.opts.disableUDP || u == nil {
+		return "", false, errors.New("ipv6 udp disabled")
+	}
+
+	stackChanged := u != a.lastSTUNStack6
+	needFullProbe := forceProbeNAT || stackChanged || a.lastMapped6 == ""
+	var (
+		mapped  string
+		summary string
+		err     error
+	)
+	if needFullProbe {
+		mapped, summary, err = u.muxConn.ProbeNATMapping6(a.opts.stuns, 2500*time.Millisecond)
+	} else {
+		mapped, err = u.muxConn.DiscoverPublicUDP6(a.opts.stuns, 2500*time.Millisecond)
+	}
+	if err == nil && !isGlobalIPv6Endpoint(mapped) {
+		err = fmt.Errorf("STUN 返回的 IPv6 地址不可路由: %s", mapped)
+	}
+	if err != nil {
+		prev := a.lastMapped6
+		a.meshMu.Lock()
+		a.localUDP6 = ""
+		a.meshMu.Unlock()
+		report := false
+		if alwaysReport || prev != "" || stackChanged {
+			log.Printf("[stun6] IPv6 探测失败(将回退 IPv4/443 中转): %v", err)
+			a.lastMapped6 = ""
+			a.lastSTUNStack6 = u
+			report = true
+		}
+		return "", a.reportCandidates(report), err
+	}
+
+	prev := a.lastMapped6
+	changed := alwaysReport || stackChanged || mapped != prev
+	a.meshMu.Lock()
+	a.localUDP6 = mapped
+	a.meshMu.Unlock()
+	if prev == "" {
+		log.Printf("[stun6] 本地公网 IPv6 UDP: %s [%s]", mapped, summary)
+	} else if mapped != prev {
+		log.Printf("[stun6] 本地公网 IPv6 UDP 变更: %s -> %s [%s]", prev, mapped, summary)
+	}
+	a.lastMapped6 = mapped
+	a.lastSTUNStack6 = u
+	candidateChanged := a.reportCandidates(changed)
+	changed = changed || candidateChanged
+	return mapped, changed, nil
+}
+
+const maxSignaledCandidates = 24
+
+func isLikelyVirtualInterface(name string) bool {
+	lower := strings.ToLower(name)
+	for _, prefix := range []string{"docker", "br-", "veth", "virbr", "vboxnet", "vmnet", "hyper-v", "cni", "flannel", "calico"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func interfaceIP(addr net.Addr) net.IP {
+	switch v := addr.(type) {
+	case *net.IPNet:
+		return v.IP
+	case *net.IPAddr:
+		return v.IP
+	default:
+		return nil
+	}
+}
+
+func collectHostCandidates(network string, port int) []proto.Candidate {
+	if port <= 0 {
+		return nil
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+
+	portText := strconv.Itoa(port)
+	seen := make(map[string]bool)
+	var out []proto.Candidate
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || isLikelyVirtualInterface(iface.Name) {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, addr := range addrs {
+			ip := interfaceIP(addr)
+			if ip == nil {
+				continue
+			}
+			var candidateIP net.IP
+			var priority uint32
+			switch network {
+			case "udp4":
+				candidateIP = ip.To4()
+				if candidateIP == nil || !candidateIP.IsPrivate() || candidateIP.IsLoopback() || candidateIP.IsLinkLocalUnicast() {
+					continue
+				}
+				priority = 300
+			case "udp6":
+				candidateIP = ip.To16()
+				if candidateIP == nil || ip.To4() != nil || !candidateIP.IsGlobalUnicast() || candidateIP.IsPrivate() || candidateIP.IsLinkLocalUnicast() {
+					continue
+				}
+				priority = 220
+			default:
+				continue
+			}
+			addrText := net.JoinHostPort(candidateIP.String(), portText)
+			key := network + "\x00" + addrText
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, proto.Candidate{Type: "host", Network: network, Addr: addrText, Priority: priority})
+		}
+	}
+	return out
+}
+
+func candidateListsEqual(a, b []proto.Candidate) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func candidateNetwork(c proto.Candidate) string {
+	if c.Network == "udp4" || c.Network == "udp6" {
+		return c.Network
+	}
+	if host, _, err := net.SplitHostPort(c.Addr); err == nil {
+		if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+			return "udp6"
+		}
+	}
+	return "udp4"
+}
+
+func (a *peerApp) collectLocalCandidates() []proto.Candidate {
+	a.meshMu.RLock()
+	mapped4 := a.localUDP
+	mapped6 := a.localUDP6
+	a.meshMu.RUnlock()
+	a.udpMu.RLock()
+	u4 := a.udp
+	u6 := a.udp6
+	a.udpMu.RUnlock()
+
+	var out []proto.Candidate
+	if u4 != nil && u4.rawUDP != nil {
+		if local, ok := u4.rawUDP.LocalAddr().(*net.UDPAddr); ok {
+			out = append(out, collectHostCandidates("udp4", local.Port)...)
+		}
+	}
+	if u6 != nil && u6.rawUDP != nil {
+		if local, ok := u6.rawUDP.LocalAddr().(*net.UDPAddr); ok {
+			out = append(out, collectHostCandidates("udp6", local.Port)...)
+		}
+	}
+	if mapped4 != "" {
+		out = append(out, proto.Candidate{Type: "srflx", Network: "udp4", Addr: mapped4, Priority: 100})
+	}
+	if mapped6 != "" {
+		out = append(out, proto.Candidate{Type: "srflx", Network: "udp6", Addr: mapped6, Priority: 210})
+	}
+
+	seen := make(map[string]bool, len(out))
+	deduped := out[:0]
+	for _, candidate := range out {
+		if candidate.Addr == "" {
+			continue
+		}
+		candidate.Network = candidateNetwork(candidate)
+		key := candidate.Network + "\x00" + candidate.Addr
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		deduped = append(deduped, candidate)
+	}
+	if len(deduped) > maxSignaledCandidates {
+		var hosts, reflected []proto.Candidate
+		for _, candidate := range deduped {
+			if candidate.Type == "srflx" {
+				reflected = append(reflected, candidate)
+			} else {
+				hosts = append(hosts, candidate)
+			}
+		}
+		if len(reflected) > maxSignaledCandidates {
+			reflected = reflected[:maxSignaledCandidates]
+		}
+		hostLimit := maxSignaledCandidates - len(reflected)
+		if len(hosts) > hostLimit {
+			hosts = hosts[:hostLimit]
+		}
+		deduped = append(hosts, reflected...)
+	}
+	sort.SliceStable(deduped, func(i, j int) bool {
+		if deduped[i].Priority != deduped[j].Priority {
+			return deduped[i].Priority > deduped[j].Priority
+		}
+		return deduped[i].Addr < deduped[j].Addr
+	})
+	return deduped
+}
+
+func (a *peerApp) reportCandidates(force bool) bool {
+	candidates := a.collectLocalCandidates()
+	a.meshMu.Lock()
+	previous := a.localCandidates
+	a.localCandidates = append([]proto.Candidate(nil), candidates...)
+	udp4 := a.localUDP
+	ipv6 := a.localUDP6
+	nat := a.natType
+	a.meshMu.Unlock()
+	changed := force || !candidateListsEqual(previous, candidates)
+	if !changed {
+		return false
+	}
+	_ = a.sendControl(proto.MeshMsg{
+		Type:          "stun_update",
+		UDPAddr:       udp4,
+		UDPAddrSet:    true,
+		IPv6Addr:      ipv6,
+		IPv6AddrSet:   true,
+		Candidates:    candidates,
+		CandidatesSet: true,
+		NATType:       nat,
+		CertSHA256:    a.certHex,
+	})
+	return true
 }
 
 func (a *peerApp) probeQUICOnce(ctx context.Context, qc quic.Connection, timeout time.Duration) (time.Duration, error) {
@@ -1280,6 +1615,25 @@ func (a *peerApp) probeActiveLinksRTT(ctx context.Context) {
 	}
 }
 
+func candidatesHaveNetwork(candidates []proto.Candidate, network string) bool {
+	for _, candidate := range candidates {
+		if candidateNetwork(candidate) == network && candidate.Addr != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func peerHasCandidate(info proto.PeerInfo, network string) bool {
+	if candidatesHaveNetwork(info.Candidates, network) {
+		return true
+	}
+	if network == "udp6" {
+		return info.IPv6Addr != ""
+	}
+	return info.UDPAddr != ""
+}
+
 func (a *peerApp) runSpeedTest(ctx context.Context, testID, targetID string, durationMs int) {
 	if testID == "" || targetID == "" {
 		return
@@ -1351,6 +1705,9 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 		if u := a.getUDP(); u != nil {
 			u.muxConn.SetToken(msg.AccountKey)
 		}
+		if u6 := a.getUDP6(); u6 != nil {
+			u6.muxConn.SetToken(msg.AccountKey)
+		}
 	}
 	a.rules = msg.Rules
 
@@ -1374,10 +1731,12 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 			prevOnline := pl.info.Online
 			prevCert := pl.info.CertSHA256
 			prevUDP := pl.info.UDPAddr
+			prevIPv6 := pl.info.IPv6Addr
+			prevCandidates := append([]proto.Candidate(nil), pl.info.Candidates...)
 			pl.info = p
 			restarted := prevOnline && p.Online && prevCert != "" && p.CertSHA256 != "" && prevCert != p.CertSHA256
 			wentOffline := prevOnline && !p.Online
-			udpChanged := prevOnline && p.Online && !restarted && prevUDP != "" && p.UDPAddr != "" && prevUDP != p.UDPAddr
+			udpChanged := prevOnline && p.Online && !restarted && (prevUDP != p.UDPAddr || prevIPv6 != p.IPv6Addr || !candidateListsEqual(prevCandidates, p.Candidates))
 			pl.mu.Unlock()
 
 			if wentOffline {
@@ -1391,7 +1750,7 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 				pl.clearRelay(nil)
 				pl.resetBackoff()
 			} else if udpChanged {
-				log.Printf("[mesh] 同账号设备 %s 公网 UDP 变更 (%s -> %s)，保留可用直连并刷新重连状态", p.Name, prevUDP, p.UDPAddr)
+				log.Printf("[mesh] 同账号设备 %s 公网候选变更 (v4 %s -> %s, v6 %s -> %s)，保留可用直连并刷新重连状态", p.Name, prevUDP, p.UDPAddr, prevIPv6, p.IPv6Addr)
 				active := pl.getQUIC() != nil
 				pl.mu.Lock()
 				pl.respFailCount = 0
@@ -1409,14 +1768,16 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 		}
 
 		if p.Online && a.cfg.DeviceID < p.ID {
-			if a.stunDone && a.localUDP != "" && p.UDPAddr != "" && p.CertSHA256 != "" && pl.getQUIC() == nil {
+			v4Candidate := (a.localUDP != "" || candidatesHaveNetwork(a.localCandidates, "udp4")) && peerHasCandidate(p, "udp4")
+			v6Candidate := (a.localUDP6 != "" || candidatesHaveNetwork(a.localCandidates, "udp6")) && peerHasCandidate(p, "udp6")
+			if a.stunDone && (v4Candidate || v6Candidate) && p.CertSHA256 != "" && pl.getQUIC() == nil {
 				pl.mu.Lock()
 				due := !pl.punching && (pl.nextAttempt.IsZero() || !time.Now().Before(pl.nextAttempt))
 				pl.mu.Unlock()
 				if due {
 					toPunch = append(toPunch, p.ID)
 				}
-			} else if (a.opts.disableUDP || (a.stunDone && (a.localUDP == "" || p.UDPAddr == ""))) && pl.getRelay() == nil {
+			} else if (a.opts.disableUDP || (a.stunDone && !v4Candidate && !v6Candidate)) && pl.getRelay() == nil {
 				toWarmRelay = append(toWarmRelay, p.ID)
 			}
 		}
@@ -1450,7 +1811,9 @@ func (a *peerApp) triggerInitialPunches() {
 	var targets []string
 	for id, pl := range a.peers {
 		pl.mu.Lock()
-		ok := pl.info.Online && pl.info.UDPAddr != "" && pl.info.CertSHA256 != "" && !pl.punching
+		ok := pl.info.Online && pl.info.CertSHA256 != "" && !pl.punching &&
+			(((a.localUDP != "" || candidatesHaveNetwork(a.localCandidates, "udp4")) && peerHasCandidate(pl.info, "udp4")) ||
+				((a.localUDP6 != "" || candidatesHaveNetwork(a.localCandidates, "udp6")) && peerHasCandidate(pl.info, "udp6")))
 		pl.mu.Unlock()
 		if ok && a.cfg.DeviceID < id && pl.getQUIC() == nil {
 			targets = append(targets, id)
@@ -1467,6 +1830,7 @@ func (a *peerApp) handleRepunchRequest(ctx context.Context) {
 	if oldLocal, newLocal, didRebind, err := a.rebindUDP(ctx, false); err == nil && didRebind {
 		log.Printf("[p2p] 手动重打前已重建本地 UDP 端口 (%s -> %s)", oldLocal, newLocal)
 		_, _, _ = a.probeAndReportSTUN(true, true)
+		_, _, _ = a.probeAndReportSTUN6(true, true)
 	}
 	a.meshMu.RLock()
 	var targets []string
@@ -1487,7 +1851,7 @@ func (a *peerApp) handleRepunchRequest(ctx context.Context) {
 
 func (a *peerApp) maintainLinks(ctx context.Context) {
 	a.meshMu.RLock()
-	localReady := a.stunDone && a.localUDP != ""
+	localReady := a.stunDone && len(a.localCandidates) > 0
 	var toPunch []string
 	var toRelay []string
 	for id, pl := range a.peers {
@@ -1496,7 +1860,9 @@ func (a *peerApp) maintainLinks(ctx context.Context) {
 		}
 		pl.mu.Lock()
 		online := pl.info.Online
-		udpReady := pl.info.UDPAddr != "" && pl.info.CertSHA256 != ""
+		udpReady := pl.info.CertSHA256 != "" &&
+			(((a.localUDP != "" || candidatesHaveNetwork(a.localCandidates, "udp4")) && peerHasCandidate(pl.info, "udp4")) ||
+				((a.localUDP6 != "" || candidatesHaveNetwork(a.localCandidates, "udp6")) && peerHasCandidate(pl.info, "udp6")))
 		due := !pl.punching && (pl.nextAttempt.IsZero() || !time.Now().Before(pl.nextAttempt))
 		pl.mu.Unlock()
 		if !online {
@@ -1523,9 +1889,109 @@ func (a *peerApp) maintainLinks(ctx context.Context) {
 	}
 }
 
+type punchCandidate struct {
+	stack    *udpStack
+	addr     *net.UDPAddr
+	label    string
+	priority uint32
+}
+
+func isGlobalIPv6Endpoint(raw string) bool {
+	host, _, err := net.SplitHostPort(raw)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.To4() == nil && ip.IsGlobalUnicast() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast()
+}
+
+func (a *peerApp) punchCandidates(msg proto.MeshMsg) []punchCandidate {
+	var out []punchCandidate
+	seen := make(map[string]bool)
+	appendCandidate := func(candidate proto.Candidate) {
+		network := candidateNetwork(candidate)
+		var stack *udpStack
+		if network == "udp6" {
+			stack = a.getUDP6()
+		} else {
+			stack = a.getUDP()
+		}
+		if stack == nil || candidate.Addr == "" {
+			return
+		}
+		addr, err := net.ResolveUDPAddr(network, candidate.Addr)
+		if err != nil || addr == nil {
+			return
+		}
+		key := network + "\x00" + addr.String()
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		priority := candidate.Priority
+		if priority == 0 {
+			if network == "udp6" {
+				priority = 200
+			} else {
+				priority = 100
+			}
+		}
+		label := candidate.Type
+		if label == "" {
+			label = "candidate"
+		}
+		out = append(out, punchCandidate{stack: stack, addr: addr, label: label + "/" + network, priority: priority})
+	}
+	for _, candidate := range msg.PeerCandidates {
+		appendCandidate(candidate)
+	}
+	// These fields keep older peers and older relay servers interoperable.
+	if len(out) == 0 && msg.PeerIPv6Addr != "" {
+		appendCandidate(proto.Candidate{Type: "srflx", Network: "udp6", Addr: msg.PeerIPv6Addr, Priority: 200})
+	}
+	if len(out) == 0 && msg.PeerUDPAddr != "" {
+		appendCandidate(proto.Candidate{Type: "srflx", Network: "udp4", Addr: msg.PeerUDPAddr, Priority: 100})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].priority != out[j].priority {
+			return out[i].priority > out[j].priority
+		}
+		return out[i].addr.String() < out[j].addr.String()
+	})
+	return out
+}
+
+func (a *peerApp) stackForAddr(addr *net.UDPAddr) *udpStack {
+	if addr == nil {
+		return nil
+	}
+	if addr.IP.To4() == nil {
+		return a.getUDP6()
+	}
+	return a.getUDP()
+}
+
+func candidateAddrSet(candidates []punchCandidate, addr *net.UDPAddr) bool {
+	if addr == nil {
+		return false
+	}
+	for _, candidate := range candidates {
+		if candidate.addr != nil && candidate.addr.String() == addr.String() {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
-	u := a.getUDP()
-	if a.opts.disableUDP || u == nil || msg.PeerDeviceID == "" || msg.Nonce == "" {
+	if a.opts.disableUDP || msg.PeerDeviceID == "" || msg.Nonce == "" {
+		return
+	}
+	candidates := a.punchCandidates(msg)
+	if len(candidates) == 0 {
+		if msg.InitiatorID == a.cfg.DeviceID {
+			_, _ = a.ensureRelay(ctx, msg.PeerDeviceID)
+		}
 		return
 	}
 	a.meshMu.RLock()
@@ -1542,10 +2008,6 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 	}
 
 	pkt := proto.MakePunchPacket(a.getAccountKey(), msg.Nonce)
-	var raddr *net.UDPAddr
-	if msg.PeerUDPAddr != "" {
-		raddr, _ = net.ResolveUDPAddr("udp4", msg.PeerUDPAddr)
-	}
 
 	isInitiator := msg.InitiatorID == a.cfg.DeviceID
 	if !isInitiator {
@@ -1566,14 +2028,19 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 			a.triggerStatusReport()
 		}()
 		a.triggerStatusReport()
-		punchCh, cleanup := a.registerPunchChan(u, msg.Nonce)
+		stacks := make([]*udpStack, 0, len(candidates))
+		for _, candidate := range candidates {
+			stacks = append(stacks, candidate.stack)
+		}
+		punchCh, cleanup := a.registerPunchChans(msg.Nonce, stacks...)
 		defer cleanup()
 		// Responder: send punch burst and echo back to any learned real source addr
-		if raddr != nil {
-			log.Printf("[punch] 向 %s (%s) 发送打洞包", peerName, raddr)
+		for _, candidate := range candidates {
+			candidate := candidate
+			log.Printf("[punch] 向 %s (%s/%s) 发送打洞包", peerName, candidate.label, candidate.addr)
 			go func() {
 				for i := 0; i < punchBurstCount; i++ {
-					_, _ = u.muxConn.WriteUDP(pkt, raddr)
+					_, _ = candidate.stack.muxConn.WriteUDP(pkt, candidate.addr)
 					time.Sleep(punchBurstInterval)
 				}
 			}()
@@ -1593,10 +2060,14 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 				}
 				seen[k] = true
 				log.Printf("[punch] 收到 %s 打洞包 <- %s (上报=%s)", peerName, k, msg.PeerUDPAddr)
-				if raddr == nil || k != raddr.String() {
+				stack := a.stackForAddr(ev.Addr)
+				if stack == nil {
+					continue
+				}
+				if !candidateAddrSet(candidates, ev.Addr) {
 					go func(dst *net.UDPAddr) {
 						for i := 0; i < punchEchoCount; i++ {
-							_, _ = u.muxConn.WriteUDP(pkt, dst)
+							_, _ = stack.muxConn.WriteUDP(pkt, dst)
 							time.Sleep(punchEchoInterval)
 						}
 					}(ev.Addr)
@@ -1627,7 +2098,11 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 		}
 	}
 
-	punchCh, cleanup := a.registerPunchChan(u, msg.Nonce)
+	stacks := make([]*udpStack, 0, len(candidates))
+	for _, candidate := range candidates {
+		stacks = append(stacks, candidate.stack)
+	}
+	punchCh, cleanup := a.registerPunchChans(msg.Nonce, stacks...)
 	defer cleanup()
 
 	// Initiator: serialize punch per peer and race reported UDP + learned real UDP
@@ -1651,15 +2126,15 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 		}
 	}()
 
-	if raddr == nil || msg.PeerCert == "" {
+	if msg.PeerCert == "" {
 		_, _ = pl.recordPunchFailure()
 		_, _ = a.ensureRelay(ctx, msg.PeerDeviceID)
 		return
 	}
 
 	start := time.Now()
-	log.Printf("[p2p] 开始向 %s (%s) 打洞直连 (超时 %s)", peerName, raddr, a.opts.punchTimeout)
-	qc, connectedAddr, err := a.dialWithPunch(ctx, u, peerName, raddr, msg.Nonce, msg.PeerCert, punchCh)
+	log.Printf("[p2p] 开始向 %s (候选优先级竞速, %d 个候选) 打洞直连 (超时 %s)", peerName, len(candidates), a.opts.punchTimeout)
+	qc, connectedAddr, err := a.dialWithPunchCandidates(ctx, peerName, candidates, msg.Nonce, msg.PeerCert, punchCh)
 	if err != nil {
 		d, failCount := pl.recordPunchFailure()
 		log.Printf("[p2p] 与 %s P2P 打洞超时 (%v)，自动预热 443 WSS 中转 (连续失败 %d 次，%s 后后台重试)", peerName, err, failCount, d)
@@ -1675,7 +2150,7 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 		rttMs = 1
 	}
 	log.Printf("[p2p] 与 %s P2P 直连建立成功(mTLS已验) -> %s (握手 %dms)", peerName, connectedAddr, rttMs)
-	if !a.adoptQUIC(u, pl, qc, rttMs, connectedAddr.String()) {
+	if !a.adoptQUIC(a.stackForAddr(connectedAddr), pl, qc, rttMs, connectedAddr.String()) {
 		_ = qc.CloseWithError(0, "udp stack replaced")
 		return
 	}
@@ -1683,36 +2158,32 @@ func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 }
 
 func (a *peerApp) dialWithPunch(parentCtx context.Context, u *udpStack, peerName string, raddr *net.UDPAddr, nonce, peerCert string, punchCh <-chan proto.PunchEvent) (quic.Connection, *net.UDPAddr, error) {
+	return a.dialWithPunchCandidates(parentCtx, peerName, []punchCandidate{{stack: u, addr: raddr, label: "IPv4"}}, nonce, peerCert, punchCh)
+}
+
+func (a *peerApp) dialWithPunchCandidates(parentCtx context.Context, peerName string, candidates []punchCandidate, nonce, peerCert string, punchCh <-chan proto.PunchEvent) (quic.Connection, *net.UDPAddr, error) {
 	ctx, cancel := context.WithTimeout(parentCtx, a.opts.punchTimeout)
 	defer cancel()
 
 	pkt := proto.MakePunchPacket(a.getAccountKey(), nonce)
-	go func() {
-		for i := 0; i < punchBurstCount; i++ {
-			select {
-			case <-ctx.Done():
-				return
-			default:
-				if u.retiring.Load() {
-					return
-				}
-				_, _ = u.muxConn.WriteUDP(pkt, raddr)
-				time.Sleep(punchBurstInterval)
-			}
-		}
-	}()
+	if len(candidates) == 0 {
+		return nil, nil, errors.New("no UDP punch candidates")
+	}
 
 	type dialResult struct {
 		conn quic.Connection
 		addr *net.UDPAddr
 		err  error
 	}
-	resCh := make(chan dialResult, 8)
+	resCh := make(chan dialResult, len(candidates)+8)
 	dialed := make(map[string]bool)
 	var dialedMu sync.Mutex
 	var dialWg sync.WaitGroup
 
-	startDial := func(dst *net.UDPAddr) {
+	startDial := func(candidate punchCandidate, dst *net.UDPAddr) {
+		if candidate.stack == nil || dst == nil {
+			return
+		}
 		key := dst.String()
 		dialedMu.Lock()
 		if dialed[key] {
@@ -1725,17 +2196,57 @@ func (a *peerApp) dialWithPunch(parentCtx context.Context, u *udpStack, peerName
 		dialWg.Add(1)
 		go func(target *net.UDPAddr) {
 			defer dialWg.Done()
-			if u.retiring.Load() {
+			if candidate.stack.retiring.Load() {
 				resCh <- dialResult{addr: target, err: net.ErrClosed}
 				return
 			}
 			tlsCfg := proto.ClientTLSConfig(a.cert, peerCert)
-			conn, err := u.tr.Dial(ctx, target, tlsCfg, defaultPeerQUICConfig())
+			conn, err := candidate.stack.tr.Dial(ctx, target, tlsCfg, defaultPeerQUICConfig())
 			resCh <- dialResult{conn: conn, addr: target, err: err}
 		}(dst)
 	}
 
-	startDial(raddr)
+	launchCandidate := func(candidate punchCandidate) {
+		if candidate.stack == nil || candidate.addr == nil {
+			return
+		}
+		go func() {
+			for i := 0; i < punchBurstCount; i++ {
+				select {
+				case <-ctx.Done():
+					return
+				default:
+					if candidate.stack.retiring.Load() {
+						return
+					}
+					_, _ = candidate.stack.muxConn.WriteUDP(pkt, candidate.addr)
+					time.Sleep(punchBurstInterval)
+				}
+			}
+		}()
+		startDial(candidate, candidate.addr)
+	}
+
+	// Candidates are sorted by policy priority. Candidates in one tier race
+	// together, while lower tiers get a small head start window for LAN paths.
+	launchCandidate(candidates[0])
+	delay := time.Duration(0)
+	for i := 1; i < len(candidates); i++ {
+		candidate := candidates[i]
+		if candidate.priority < candidates[i-1].priority {
+			delay += 50 * time.Millisecond
+		}
+		candidateDelay := delay
+		go func() {
+			t := time.NewTimer(candidateDelay)
+			defer t.Stop()
+			select {
+			case <-t.C:
+				launchCandidate(candidate)
+			case <-ctx.Done():
+			}
+		}()
+	}
 
 	go func() {
 		seen := make(map[string]bool)
@@ -1752,23 +2263,27 @@ func (a *peerApp) dialWithPunch(parentCtx context.Context, u *udpStack, peerName
 					continue
 				}
 				seen[k] = true
-				log.Printf("[p2p] 收到 %s 打洞包 <- %s (上报=%s)", peerName, k, raddr)
-				if k != raddr.String() {
+				log.Printf("[p2p] 收到 %s 打洞包 <- %s", peerName, k)
+				stack := a.stackForAddr(ev.Addr)
+				if stack == nil {
+					continue
+				}
+				if !candidateAddrSet(candidates, ev.Addr) {
 					go func(dst *net.UDPAddr) {
 						for i := 0; i < punchCandidateBursts; i++ {
 							select {
 							case <-ctx.Done():
 								return
 							default:
-								if u.retiring.Load() {
+								if stack.retiring.Load() {
 									return
 								}
-								_, _ = u.muxConn.WriteUDP(pkt, dst)
+								_, _ = stack.muxConn.WriteUDP(pkt, dst)
 								time.Sleep(punchEchoInterval)
 							}
 						}
 					}(ev.Addr)
-					startDial(ev.Addr)
+					startDial(punchCandidate{stack: stack, addr: ev.Addr, label: "learned"}, ev.Addr)
 				}
 			}
 		}
@@ -1913,7 +2428,8 @@ func (a *peerApp) handleRelayAccept(ctx context.Context, msg proto.MeshMsg) {
 func (a *peerApp) openStreamToPeer(peerID, serviceName string) (io.ReadWriteCloser, string, error) {
 	a.meshMu.RLock()
 	pl := a.peers[peerID]
-	localReady := a.stunDone && a.localUDP != ""
+	localV4Ready := a.stunDone && (a.localUDP != "" || candidatesHaveNetwork(a.localCandidates, "udp4"))
+	localV6Ready := a.stunDone && (a.localUDP6 != "" || candidatesHaveNetwork(a.localCandidates, "udp6"))
 	a.meshMu.RUnlock()
 	if pl == nil {
 		return nil, "", fmt.Errorf("目标设备不存在或未在线")
@@ -1938,7 +2454,9 @@ func (a *peerApp) openStreamToPeer(peerID, serviceName string) (io.ReadWriteClos
 
 	// Try P2P synchronously only if NOT currently in backoff
 	pl.mu.Lock()
-	canPunch := localReady && pl.info.Online && pl.info.UDPAddr != "" && pl.info.CertSHA256 != ""
+	canPunch := pl.info.Online && pl.info.CertSHA256 != "" &&
+		((localV4Ready && peerHasCandidate(pl.info, "udp4")) ||
+			(localV6Ready && peerHasCandidate(pl.info, "udp6")))
 	inBackoff := pl.failCount > 0
 	due := pl.nextAttempt.IsZero() || !time.Now().Before(pl.nextAttempt)
 	pl.mu.Unlock()

@@ -3,6 +3,7 @@ package proto
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"testing"
@@ -10,6 +11,46 @@ import (
 
 	"github.com/quic-go/quic-go"
 )
+
+func TestParseSTUNIPv6XORMappedAddress(t *testing.T) {
+	txID := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}
+	ip := net.ParseIP("2001:db8::1234").To16()
+	port := uint16(54321)
+	magic := []byte{0x21, 0x12, 0xa4, 0x42}
+	attr := make([]byte, 24)
+	binary.BigEndian.PutUint16(attr[0:2], 0x0020)
+	binary.BigEndian.PutUint16(attr[2:4], 20)
+	attr[4] = 0
+	attr[5] = 2
+	binary.BigEndian.PutUint16(attr[6:8], port^0x2112)
+	for i := range ip {
+		var mask byte
+		if i < len(magic) {
+			mask = magic[i]
+		} else {
+			mask = txID[i-len(magic)]
+		}
+		attr[8+i] = ip[i] ^ mask
+	}
+	resp := make([]byte, 20+len(attr))
+	binary.BigEndian.PutUint16(resp[0:2], 0x0101)
+	binary.BigEndian.PutUint16(resp[2:4], uint16(len(attr)))
+	binary.BigEndian.PutUint32(resp[4:8], 0x2112A442)
+	copy(resp[8:20], txID)
+	copy(resp[20:], attr)
+
+	got, err := parseSTUNResponse(resp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, gotPort, err := net.SplitHostPort(got)
+	if err != nil {
+		t.Fatalf("invalid mapped IPv6 address %q: %v", got, err)
+	}
+	if host != "2001:db8::1234" || gotPort != "54321" {
+		t.Fatalf("unexpected mapped address %q", got)
+	}
+}
 
 func TestStreamHeaderAuth(t *testing.T) {
 	var buf bytes.Buffer

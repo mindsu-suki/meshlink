@@ -204,6 +204,13 @@ func startTestMeshRelay(t *testing.T) (*store.Store, *store.User, *httptest.Serv
 			case "punch_req":
 				r.mu.Lock()
 				tgt := r.peers[msg.TargetDeviceID]
+				selfUDP := lp.udp
+				selfCert := lp.cert
+				var targetUDP, targetCert string
+				if tgt != nil {
+					targetUDP = tgt.udp
+					targetCert = tgt.cert
+				}
 				r.mu.Unlock()
 				if tgt == nil {
 					continue
@@ -213,8 +220,8 @@ func startTestMeshRelay(t *testing.T) (*store.Store, *store.User, *httptest.Serv
 					initID = tgt.dev.ID
 				}
 				nonce := randomHex16()
-				lp.send(proto.MeshMsg{Type: "punch_go", PeerDeviceID: tgt.dev.ID, PeerUDPAddr: tgt.udp, PeerCert: tgt.cert, Nonce: nonce, InitiatorID: initID})
-				tgt.send(proto.MeshMsg{Type: "punch_go", PeerDeviceID: dev.ID, PeerUDPAddr: lp.udp, PeerCert: lp.cert, Nonce: nonce, InitiatorID: initID})
+				lp.send(proto.MeshMsg{Type: "punch_go", PeerDeviceID: tgt.dev.ID, PeerUDPAddr: targetUDP, PeerCert: targetCert, Nonce: nonce, InitiatorID: initID})
+				tgt.send(proto.MeshMsg{Type: "punch_go", PeerDeviceID: dev.ID, PeerUDPAddr: selfUDP, PeerCert: selfCert, Nonce: nonce, InitiatorID: initID})
 			}
 		}
 	})
