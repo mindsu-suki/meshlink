@@ -25,6 +25,7 @@ func newTestServer(t *testing.T) (*appServer, *httptest.Server, string) {
 	dlDir := filepath.Join(dir, "dl")
 	_ = os.MkdirAll(dlDir, 0755)
 	_ = os.WriteFile(filepath.Join(dlDir, "p2p-peer-linux-amd64"), []byte("fake-elf-binary"), 0644)
+	_ = os.WriteFile(filepath.Join(dlDir, "meshlink-android-arm64.apk"), []byte("fake-apk-binary"), 0644)
 
 	st, err := store.Open(filepath.Join(dir, "state.json"))
 	if err != nil {
@@ -113,8 +114,17 @@ func TestWebUIAuthDeviceLimitAndDownloads(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&dlList)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || len(dlList.Files) != 1 || dlList.DownloadToken == "" {
+	if resp.StatusCode != http.StatusOK || len(dlList.Files) != 2 || dlList.DownloadToken == "" {
 		t.Fatalf("unexpected downloads list: %+v", dlList)
+	}
+	var sawAndroid bool
+	for _, file := range dlList.Files {
+		if file["filename"] == "meshlink-android-arm64.apk" && file["label"] == "Android ARM64 APK (手机直接安装)" {
+			sawAndroid = true
+		}
+	}
+	if !sawAndroid {
+		t.Fatalf("android APK missing from downloads list: %+v", dlList.Files)
 	}
 
 	// Unauthenticated download rejected
@@ -133,6 +143,16 @@ func TestWebUIAuthDeviceLimitAndDownloads(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || string(dlBytes) != "fake-elf-binary" {
 		t.Fatalf("signed download failed status=%d body=%q", resp.StatusCode, string(dlBytes))
+	}
+
+	resp, err = http.Get(base + "/api/downloads/meshlink-android-arm64.apk?dt=" + dlList.DownloadToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dlBytes, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(dlBytes) != "fake-apk-binary" {
+		t.Fatalf("android signed download failed status=%d body=%q", resp.StatusCode, string(dlBytes))
 	}
 
 	// 5. Device direct login enforces 5-device cap

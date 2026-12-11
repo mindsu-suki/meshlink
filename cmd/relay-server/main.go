@@ -1083,6 +1083,7 @@ var downloadableClients = []struct {
 	{"p2p-peer-windows-amd64.exe", "Windows 64位 (双击自动登录组网)", "windows", "amd64"},
 	{"p2p-peer-linux-amd64", "Linux x86_64 (Ubuntu / Debian / CentOS / WSL)", "linux", "amd64"},
 	{"p2p-peer-linux-arm64", "Linux ARM64 (树莓派 / ARM 云主机)", "linux", "arm64"},
+	{"meshlink-android-arm64.apk", "Android ARM64 APK (手机直接安装)", "android", "arm64"},
 }
 
 func fileSHA256(path string) (string, error) {

@@ -784,6 +784,21 @@ tbody tr.selected { background: var(--relay-tint); }
   flex-shrink: 0;
 }
 .cmd-copy:hover { background: rgba(255, 255, 255, 0.22); }
+.apk-install-note {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--relay-line);
+  border-radius: 9px;
+  background: var(--relay-tint);
+  color: var(--ink-2);
+  font-size: 12.5px;
+}
+.apk-install-note strong { color: var(--relay); white-space: nowrap; }
+@media (max-width: 560px) {
+  .apk-install-note { align-items: flex-start; flex-direction: column; gap: 3px; }
+}
 
 .steps-list {
   margin-top: 18px;
@@ -1329,7 +1344,7 @@ tbody tr.selected { background: var(--relay-tint); }
             <div class="step-item">
               <div class="step-num">第一步</div>
               <div class="step-title">下载并运行程序</div>
-              <div class="step-desc">Windows 直接双击运行；Linux 执行上方命令赋予执行权限后启动。</div>
+              <div class="step-desc">Windows 和 Linux 按平台下载运行；Android 直接下载 APK 安装。</div>
             </div>
             <div class="step-item">
               <div class="step-num">第二步</div>
@@ -1470,6 +1485,7 @@ tbody tr.selected { background: var(--relay-tint); }
     moon: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
     win: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><path d="M3 5.5 10.4 4.5v7H3v-6zm0 13 7.4 1v-7H3v6zm8.3 1.15L21 21v-8.5h-9.7v7.15zm0-15.3V11.5H21V3l-9.7 1.35z"/></svg>',
     linux: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>',
+    android: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="6" width="14" height="15" rx="2"/><path d="M8 3l-2-2M16 3l2-2M8 6l-1.5-3M16 6l1.5-3M8 11h.01M16 11h.01"/></svg>',
     host: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
     copy: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
     chevron: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>'
@@ -2635,6 +2651,7 @@ tbody tr.selected { background: var(--relay-tint); }
     }
     const shortLabels = (fn) => {
       if (fn.includes('windows')) return { icon: ICONS.win, name: 'Windows (64位)' };
+      if (fn.endsWith('.apk')) return { icon: ICONS.android, name: 'Android (ARM64)' };
       if (fn.includes('arm64')) return { icon: ICONS.linux, name: 'Linux (ARM64)' };
       return { icon: ICONS.linux, name: 'Linux (x86_64)' };
     };
@@ -2651,9 +2668,15 @@ tbody tr.selected { background: var(--relay-tint); }
     const dlUrl = origin + '/api/downloads/' + encodeURIComponent(f.filename) + '?dt=' + encodeURIComponent(state.downloads.download_token);
     const sizeMB = (f.size / (1024 * 1024)).toFixed(1) + ' MB';
     const isWin = f.filename.endsWith('.exe');
+    const isAndroid = f.filename.endsWith('.apk');
     const cmd = isWin
       ? ('Invoke-WebRequest -Uri "' + dlUrl + '" -OutFile "p2p-peer.exe"; .\\p2p-peer.exe')
       : ('curl -fL "' + dlUrl + '" -o p2p-peer && chmod +x p2p-peer && ./p2p-peer');
+
+    const actionNote = isAndroid
+      ? `<div class="apk-install-note"><strong>手机安装</strong><span>在 Android 手机上下载后打开 APK。首次安装时按系统提示允许浏览器安装应用。</span></div>`
+      : `<div class="sub-label" style="margin-bottom:6px;"><span>${isWin ? 'PowerShell 一键下载并启动' : '终端一键下载并启动（签名 15 分钟内有效）'}</span></div>
+         <div class="cmd-well"><span>${esc(cmd)}</span><button class="cmd-copy" id="btnCopyDlCmd" type="button">复制命令</button></div>`;
 
     $('dlContent').innerHTML = `
       <div class="dl-summary">
@@ -2665,15 +2688,10 @@ tbody tr.selected { background: var(--relay-tint); }
         </div>
         <a class="btn btn-primary" href="${esc(dlUrl)}" download="${esc(f.filename)}">下载客户端</a>
       </div>
-      <div class="sub-label" style="margin-bottom:6px;">
-        <span>${isWin ? 'PowerShell 一键下载并启动' : '终端一键下载并启动（签名 15 分钟内有效）'}</span>
-      </div>
-      <div class="cmd-well">
-        <span>${esc(cmd)}</span>
-        <button class="cmd-copy" id="btnCopyDlCmd" type="button">复制命令</button>
-      </div>
+      ${actionNote}
     `;
-    $('btnCopyDlCmd').addEventListener('click', () => copyText(cmd, '安装启动命令'));
+    const copyBtn = $('btnCopyDlCmd');
+    if (copyBtn) copyBtn.addEventListener('click', () => copyText(cmd, '安装启动命令'));
   }
 
   // Device Code Approval Modal
