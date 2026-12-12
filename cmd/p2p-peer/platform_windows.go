@@ -26,6 +26,8 @@ const (
 	statusInterval    = 3 * time.Second
 )
 
+var instanceMutex windows.Handle
+
 // setupPlatformLog starts a fresh p2p-peer.log next to the executable. The
 // file is truncated on every start, so it only ever holds the current run.
 func setupPlatformLog(exePath string) io.Closer {
@@ -54,10 +56,11 @@ func acquireSingleInstance() bool {
 		return true
 	}
 	handle, err := windows.CreateMutex(nil, false, name)
-	if err == windows.ERROR_ALREADY_EXISTS && handle != 0 {
-		_ = windows.CloseHandle(handle)
+	if err != nil {
+		return false
 	}
-	return err != windows.ERROR_ALREADY_EXISTS
+	instanceMutex = handle
+	return true
 }
 
 func showMessage(message string) {
