@@ -24,8 +24,9 @@ import (
 var trayIcon []byte
 
 const (
-	instanceMutexName = "Local\\MeshLinkPeer"
-	statusInterval    = 3 * time.Second
+	instanceMutexName  = "Local\\MeshLinkPeer"
+	statusInterval     = 3 * time.Second
+	autoUpdateInterval = 30 * time.Minute
 )
 
 var instanceMutex windows.Handle
@@ -41,8 +42,9 @@ type connectResult struct {
 }
 
 type updateResult struct {
-	updated bool
-	err     error
+	updated   bool
+	err       error
+	automatic bool
 }
 
 type windowsEngine struct {
@@ -196,7 +198,7 @@ func runPlatform(initialApp *peer.App, consoleURL string, opts platformOptions) 
 		systray.AddSeparator()
 		autoStart := systray.AddMenuItemCheckbox("开机自启", "登录 Windows 后自动启动 MeshLink", opts.Settings.AutoStart)
 		autoConnect := systray.AddMenuItemCheckbox("自动连接", "启动时自动连接，取消后立即断开当前连接", opts.Settings.AutoConnect)
-		autoUpdate := systray.AddMenuItemCheckbox("自动更新", "启动时检查并下载服务端的新版本", opts.Settings.AutoUpdate)
+		autoUpdate := systray.AddMenuItemCheckbox("自动更新", "启动时及每 30 分钟检查，发现新版后自动下载并重启", opts.Settings.AutoUpdate)
 		systray.AddSeparator()
 		repunch := systray.AddMenuItem("重新打洞", "重试尚未直连的对端")
 		checkUpdate := systray.AddMenuItem("立即检查更新", "立即从服务端检查并下载新版本")
@@ -238,10 +240,33 @@ func runPlatform(initialApp *peer.App, consoleURL string, opts platformOptions) 
 			defer close(eventDone)
 			ticker := time.NewTicker(statusInterval)
 			defer ticker.Stop()
+			updateTicker := time.NewTicker(autoUpdateInterval)
+			defer updateTicker.Stop()
 			connectDone := make(chan connectResult, 1)
 			updateDone := make(chan updateResult, 1)
 			connecting := false
 			checking := false
+			beginUpdateCheck := func(automatic bool) {
+				if checking || opts.CheckUpdate == nil {
+					return
+				}
+				checking = true
+				if automatic {
+					autoUpdate.SetTitle("正在自动更新…")
+				} else {
+					checkUpdate.Disable()
+					checkUpdate.SetTitle("正在检查更新…")
+				}
+				updateCtx, cancelUpdate := context.WithTimeout(ctx, 2*time.Minute)
+				go func() {
+					updated, err := opts.CheckUpdate(updateCtx)
+					cancelUpdate()
+					select {
+					case updateDone <- updateResult{updated: updated, err: err, automatic: automatic}:
+					case <-ctx.Done():
+					}
+				}()
+			}
 			for {
 				app, runDone := engine.current()
 				select {
@@ -259,6 +284,10 @@ func runPlatform(initialApp *peer.App, consoleURL string, opts platformOptions) 
 					}
 				case <-ticker.C:
 					updateStatus()
+				case <-updateTicker.C:
+					if opts.Settings.AutoUpdate && !connecting {
+						beginUpdateCheck(true)
+					}
 				case <-autoStart.ClickedCh:
 					opts.Settings.AutoStart = !opts.Settings.AutoStart
 					if err := setAutoStart(opts.Settings.AutoStart, opts.SelfExe, opts.Args); err != nil {
@@ -301,6 +330,9 @@ func runPlatform(initialApp *peer.App, consoleURL string, opts platformOptions) 
 						current, _ := engine.current()
 						if opts.Settings.AutoConnect && current == nil {
 							engine.start(ctx, result.app)
+							if opts.Settings.AutoUpdate {
+								beginUpdateCheck(true)
+							}
 						} else {
 							result.app.Close()
 						}
@@ -310,6 +342,11 @@ func runPlatform(initialApp *peer.App, consoleURL string, opts platformOptions) 
 					setChecked(autoUpdate, opts.Settings.AutoUpdate)
 					saveSettings()
 					log.Printf("[settings] 自动更新=%v", opts.Settings.AutoUpdate)
+					if !opts.Settings.AutoUpdate && checking {
+						showMessage("当前更新已开始，下载完成后会重启。")
+					} else if opts.Settings.AutoUpdate && !connecting {
+						beginUpdateCheck(true)
+					}
 				case <-repunch.ClickedCh:
 					if app != nil {
 						app.TriggerRepunch()
@@ -319,27 +356,35 @@ func runPlatform(initialApp *peer.App, consoleURL string, opts platformOptions) 
 						showMessage("正在连接设备，请完成连接后再检查更新。")
 						continue
 					}
-					if !checking {
-						checking = true
-						checkUpdate.Disable()
-						checkUpdate.SetTitle("正在检查更新…")
-						go func() {
-							updated, err := opts.CheckUpdate()
-							updateDone <- updateResult{updated: updated, err: err}
-						}()
-					}
+					beginUpdateCheck(false)
 				case result := <-updateDone:
 					checking = false
 					checkUpdate.Enable()
 					checkUpdate.SetTitle("立即检查更新")
+					autoUpdate.SetTitle("自动更新")
 					if result.err != nil {
-						log.Printf("[update] 手动更新失败: %v", result.err)
-						showMessage("更新失败，请查看 p2p-peer.log。")
+						if !errors.Is(result.err, context.Canceled) {
+							log.Printf("[update] %s更新失败: %v", updateKind(result.automatic), result.err)
+							if !result.automatic {
+								showMessage("更新失败，请查看 p2p-peer.log。")
+							}
+						}
 					} else if result.updated {
 						log.Printf("[update] 更新已下载，正在重启 MeshLink")
+						if opts.Restart != nil {
+							if err := opts.Restart(); err != nil {
+								log.Printf("[update] 自动重启失败: %v", err)
+								showMessage("更新已下载，重新双击 MeshLink 启动新版。")
+								cancel()
+								systray.Quit()
+								return
+							}
+						}
 						cancel()
 						systray.Quit()
 						return
+					} else if result.automatic {
+						log.Printf("[update] 自动检查完成，当前已是最新版本")
 					} else {
 						showMessage("当前已是最新版本。")
 					}
@@ -365,4 +410,11 @@ func runPlatform(initialApp *peer.App, consoleURL string, opts platformOptions) 
 	default:
 		return nil
 	}
+}
+
+func updateKind(automatic bool) string {
+	if automatic {
+		return "自动"
+	}
+	return "手动"
 }

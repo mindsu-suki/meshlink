@@ -180,11 +180,11 @@ func main() {
 		})
 	}
 
-	performUpdate := func() (bool, string, error) {
+	performUpdate := func(ctx context.Context) (bool, string, error) {
 		if selfExe == "" {
 			return false, "", nil
 		}
-		return checkAndSelfUpdate(cfg.Server, cfg.DeviceToken, selfExe, runtime.GOOS, runtime.GOARCH)
+		return checkAndSelfUpdateContext(ctx, cfg.Server, cfg.DeviceToken, selfExe, runtime.GOOS, runtime.GOARCH)
 	}
 
 	relaunch := func() error {
@@ -196,7 +196,7 @@ func main() {
 	}
 
 	if *updateOnly {
-		updated, newSHA, updateErr := performUpdate()
+		updated, newSHA, updateErr := performUpdate(context.Background())
 		if updateErr != nil {
 			log.Printf("[update] 更新失败: %v", updateErr)
 			showMessage("更新失败，请查看 p2p-peer.log。")
@@ -211,7 +211,7 @@ func main() {
 	}
 
 	if settings.AutoUpdate && cfg.DeviceToken != "" && os.Getenv("P2P_SKIP_UPDATE") != "1" {
-		updated, newSHA, updateErr := performUpdate()
+		updated, newSHA, updateErr := performUpdate(context.Background())
 		if updateErr != nil {
 			log.Printf("[update] 检查/自动更新跳过: %v（将继续运行当前版本）", updateErr)
 		} else if updated {
@@ -254,21 +254,14 @@ func main() {
 			}
 			return newPeerApp()
 		},
-		CheckUpdate: func() (bool, error) {
+		CheckUpdate: func(ctx context.Context) (bool, error) {
 			if cfg.DeviceToken == "" {
 				return false, errors.New("请先连接并绑定设备")
 			}
-			updated, _, updateErr := performUpdate()
-			if updateErr != nil {
-				return false, updateErr
-			}
-			if updated {
-				if err := relaunch(); err != nil {
-					return false, err
-				}
-			}
-			return updated, nil
+			updated, _, updateErr := performUpdate(ctx)
+			return updated, updateErr
 		},
+		Restart: relaunch,
 	}
 
 	if err := runPlatform(app, cfg.Server, platformOpts); err != nil && !errors.Is(err, context.Canceled) {

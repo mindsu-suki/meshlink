@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -56,6 +57,13 @@ func resolveSelfExecutable() (string, error) {
 }
 
 func checkAndSelfUpdate(serverHTTP, deviceToken, exePath, osName, arch string) (updated bool, finalSHA string, err error) {
+	return checkAndSelfUpdateContext(context.Background(), serverHTTP, deviceToken, exePath, osName, arch)
+}
+
+func checkAndSelfUpdateContext(ctx context.Context, serverHTTP, deviceToken, exePath, osName, arch string) (updated bool, finalSHA string, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, "", err
+	}
 	curSHA, err := fileSHA256Hex(exePath)
 	if err != nil {
 		return false, "", fmt.Errorf("read current binary hash: %w", err)
@@ -67,7 +75,7 @@ func checkAndSelfUpdate(serverHTTP, deviceToken, exePath, osName, arch string) (
 	checkURL := strings.TrimRight(serverHTTP, "/") + "/api/mesh/update/check?" + q.Encode()
 
 	checkClient := &http.Client{Timeout: 5 * time.Second}
-	req, err := http.NewRequest(http.MethodGet, checkURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checkURL, nil)
 	if err != nil {
 		return false, curSHA, err
 	}
@@ -93,13 +101,16 @@ func checkAndSelfUpdate(serverHTTP, deviceToken, exePath, osName, arch string) (
 	if !info.Available || info.SHA256 == "" || strings.EqualFold(info.SHA256, curSHA) {
 		return false, curSHA, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return false, curSHA, err
+	}
 
 	log.Printf("[update] 发现服务端新版本 (%s -> %s, %.1f MB)，正在自动下载更新...",
 		shortHash(curSHA), shortHash(info.SHA256), float64(info.Size)/(1024*1024))
 
 	dlURL := strings.TrimRight(serverHTTP, "/") + "/api/mesh/update/download?" + q.Encode()
 	dlClient := &http.Client{Timeout: 90 * time.Second}
-	dlReq, err := http.NewRequest(http.MethodGet, dlURL, nil)
+	dlReq, err := http.NewRequestWithContext(ctx, http.MethodGet, dlURL, nil)
 	if err != nil {
 		return false, curSHA, err
 	}
@@ -136,6 +147,10 @@ func checkAndSelfUpdate(serverHTTP, deviceToken, exePath, osName, arch string) (
 	if !strings.EqualFold(gotSHA, info.SHA256) {
 		_ = os.Remove(newPath)
 		return false, curSHA, fmt.Errorf("checksum mismatch: got %s want %s", shortHash(gotSHA), shortHash(info.SHA256))
+	}
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(newPath)
+		return false, curSHA, err
 	}
 
 	if err := replaceBinaryAtomically(exePath, newPath, osName); err != nil {

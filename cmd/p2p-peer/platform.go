@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 
@@ -37,5 +38,6 @@ type platformOptions struct {
 	SelfExe      string
 	Args         []string
 	Connect      func() (*peer.App, error)
-	CheckUpdate  func() (bool, error)
+	CheckUpdate  func(context.Context) (bool, error)
+	Restart      func() error
 }

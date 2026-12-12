@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestSelfUpdateCheckDownloadAndChecksumGuard(t *testing.T) {
@@ -97,3 +100,58 @@ func TestSelfUpdateCheckDownloadAndChecksumGuard(t *testing.T) {
 	}
 }
 
+func TestSelfUpdateContextCancellationKeepsRunningBinary(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "p2p-peer")
+	original := []byte("running-binary")
+	if err := os.WriteFile(exePath, original, 0755); err != nil {
+		t.Fatal(err)
+	}
+	downloadStarted := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/mesh/update/check":
+			_ = json.NewEncoder(w).Encode(updateCheckResp{
+				Available: true,
+				SHA256:    strings.Repeat("a", 64),
+				Size:      4 << 20,
+			})
+		case "/api/mesh/update/download":
+			close(downloadStarted)
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := checkAndSelfUpdateContext(ctx, server.URL, "dev-token", exePath, "linux", "amd64")
+		result <- err
+	}()
+	select {
+	case <-downloadStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("download did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if err == nil {
+			t.Fatal("canceled update succeeded")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("update did not stop after cancellation")
+	}
+	got, err := os.ReadFile(exePath)
+	if err != nil || string(got) != string(original) {
+		t.Fatalf("running binary changed: %q, %v", got, err)
+	}
+	if _, err := os.Stat(exePath + ".new"); !os.IsNotExist(err) {
+		t.Fatalf("partial download was not removed: %v", err)
+	}
+}
