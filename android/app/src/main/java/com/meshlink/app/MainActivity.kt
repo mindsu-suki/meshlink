@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.EditText
@@ -180,16 +181,16 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
             result.onSuccess { apk ->
                 if (apk != null) {
                     tvUpdateStatus.text = "新版已下载，请确认安装"
-                    tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.status_green))
+                    tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_green))
                     if (!isFinishing && !isDestroyed) ApkUpdate.prompt(this@MainActivity, apk)
                 } else {
                     tvUpdateStatus.text = "当前已是最新版本"
-                    tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+                    tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
                 }
             }.onFailure { error ->
                 Log.w("MeshLinkUpdate", "更新检查失败", error)
                 tvUpdateStatus.text = "更新检查失败，点击重试"
-                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.status_red))
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_red))
             }
         }
     }
