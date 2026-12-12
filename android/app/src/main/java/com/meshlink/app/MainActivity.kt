@@ -18,6 +18,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import android.util.Log
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -83,6 +84,8 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
     private lateinit var boxLogs: View
     private lateinit var tvLogs: TextView
     private lateinit var btnCopyLogs: TextView
+    private lateinit var btnCheckUpdate: TextView
+    private lateinit var tvUpdateStatus: TextView
 
     private var isBound = false
     private var isRunning = false
@@ -91,6 +94,7 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
     private var currentUserCode: String = ""
     private var pollCodeJob: Job? = null
     private var refreshJob: Job? = null
+    private var updateJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -105,6 +109,7 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
     override fun onResume() {
         super.onResume()
         startRefreshLoop()
+        checkForUpdate()
     }
 
     override fun onPause() {
@@ -160,6 +165,33 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
         boxLogs = findViewById(R.id.boxLogs)
         tvLogs = findViewById(R.id.tvLogs)
         btnCopyLogs = findViewById(R.id.btnCopyLogs)
+        btnCheckUpdate = findViewById(R.id.btnCheckUpdate)
+        tvUpdateStatus = findViewById(R.id.tvUpdateStatus)
+    }
+
+    private fun checkForUpdate() {
+        if (!isBound || updateJob?.isActive == true) return
+        tvUpdateStatus.text = "正在检查更新…"
+        tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.status_amber))
+        updateJob = launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { ApkUpdate.fetch(applicationContext) }.getOrNull()
+            }
+            result.onSuccess { apk ->
+                if (apk != null) {
+                    tvUpdateStatus.text = "新版已下载，请确认安装"
+                    tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.status_green))
+                    if (!isFinishing && !isDestroyed) ApkUpdate.prompt(this@MainActivity, apk)
+                } else {
+                    tvUpdateStatus.text = "当前已是最新版本"
+                    tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+                }
+            }.onFailure { error ->
+                Log.w("MeshLinkUpdate", "更新检查失败", error)
+                tvUpdateStatus.text = "更新检查失败，点击重试"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.status_red))
+            }
+        }
     }
 
     private fun initDefaults() {
@@ -254,6 +286,8 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
         btnCopyLogs.setOnClickListener {
             copyText("MeshLink日志", tvLogs.text.toString(), "已复制运行日志")
         }
+        btnCheckUpdate.text = "检查更新 · ${BuildConfig.VERSION_NAME}"
+        btnCheckUpdate.setOnClickListener { checkForUpdate() }
     }
 
     private fun reloadProfile() {
@@ -324,6 +358,7 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
                 reloadProfile()
                 requestNotifPermissionIfNeeded()
                 MeshLinkService.start(this@MainActivity)
+                checkForUpdate()
             }.onFailure { err ->
                 showError("登录失败: ${err.message ?: "未知错误"}")
             }
@@ -389,6 +424,7 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
                             reloadProfile()
                             requestNotifPermissionIfNeeded()
                             MeshLinkService.start(this@MainActivity)
+                            checkForUpdate()
                             return@launch
                         }
                         "expired" -> {

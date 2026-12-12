@@ -6,10 +6,8 @@ import (
 	"flag"
 	"log"
 	"os"
-	"os/signal"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/mindsu-suki/meshlink/internal/peer"
@@ -37,10 +35,20 @@ func main() {
 	disableUDP := flag.Bool("disable-udp", false, "Disable UDP P2P and force 443 WSS relay")
 	updateOnly := flag.Bool("update", false, "Check and apply client update from server, then exit")
 	noAutoUpdate := flag.Bool("no-auto-update", strings.EqualFold(os.Getenv("P2P_NO_AUTO_UPDATE"), "true") || os.Getenv("P2P_NO_AUTO_UPDATE") == "1", "Disable automatic self-update check on startup")
-	flag.Parse()
+	previousPID, args := takeRelaunchPID(os.Args[1:])
+	_ = flag.CommandLine.Parse(args)
+	if previousPID != 0 {
+		waitForProcessExit(previousPID)
+	}
+	if !acquireSingleInstance() {
+		showMessage("MeshLink 已在运行，请查看系统托盘。")
+		return
+	}
 
-	interactive := flag.NFlag() == 0
 	selfExe, _ := resolveSelfExecutable()
+	if logFile := setupPlatformLog(selfExe); logFile != nil {
+		defer logFile.Close()
+	}
 	cleanupOldBinary(selfExe)
 
 	cfgPath := *configFlag
@@ -51,7 +59,7 @@ func main() {
 	cfg, exists, err := peer.LoadConfig(cfgPath)
 	if err != nil {
 		log.Printf("读取配置文件 %s 失败: %v", cfgPath, err)
-		peer.PauseBeforeExitIfWindows(interactive)
+		showMessage("读取配置失败，请查看 p2p-peer.log。")
 		os.Exit(1)
 	}
 	if !exists || cfg == nil {
@@ -81,7 +89,7 @@ func main() {
 		parsed, err := peer.ParseExposeFlag(*exposeFlag)
 		if err != nil {
 			log.Printf("解析 -expose 失败: %v", err)
-			peer.PauseBeforeExitIfWindows(interactive)
+			showMessage("解析服务配置失败，请查看 p2p-peer.log。")
 			os.Exit(1)
 		}
 		cfg.Expose = parsed
@@ -96,7 +104,7 @@ func main() {
 	// Authenticate if no saved device token yet
 	if *updateOnly && (cfg.DeviceToken == "" || cfg.DeviceID == "") {
 		log.Printf("[update] 尚未绑定设备，请先直接运行一次完成登录后再执行 -update")
-		peer.PauseBeforeExitIfWindows(interactive)
+		showMessage("请先绑定设备再更新。")
 		os.Exit(1)
 	}
 
@@ -110,7 +118,7 @@ func main() {
 		}
 		if err != nil {
 			log.Printf("[auth] 设备绑定失败: %v", err)
-			peer.PauseBeforeExitIfWindows(interactive)
+			showMessage("绑定失败，请查看 p2p-peer.log。")
 			os.Exit(1)
 		}
 		cfg.DeviceID = devID
@@ -133,7 +141,7 @@ func main() {
 		if *updateOnly {
 			if uErr != nil {
 				log.Printf("[update] 更新失败: %v", uErr)
-				peer.PauseBeforeExitIfWindows(interactive)
+				showMessage("更新失败，请查看 p2p-peer.log。")
 				os.Exit(1)
 			}
 			if updated {
@@ -147,9 +155,9 @@ func main() {
 			log.Printf("[update] 检查/自动更新跳过: %v（将继续运行当前版本）", uErr)
 		} else if updated {
 			log.Printf("[update] 更新完成 (SHA256 %s)，正在自动拉起新版本...", shortHash(newSHA))
-			if err := relaunchUpdated(selfExe, os.Args[1:]); err != nil {
+			if err := relaunchUpdated(selfExe, args); err != nil {
 				log.Printf("[update] 自动拉起新版本失败: %v（请手动重新打开程序）", err)
-				peer.PauseBeforeExitIfWindows(interactive)
+				showMessage("请重新双击 MeshLink 启动新版。")
 				os.Exit(1)
 			}
 			return
@@ -173,7 +181,7 @@ func main() {
 	})
 	if err != nil {
 		log.Printf("初始化客户端失败: %v", err)
-		peer.PauseBeforeExitIfWindows(interactive)
+		showMessage("启动失败，请查看 p2p-peer.log。")
 		os.Exit(1)
 	}
 	defer app.Close()
@@ -181,10 +189,7 @@ func main() {
 	log.Printf("[peer] MeshLink 已启动 | 设备=%s (%s) | 暴露服务=%v | 控制台=%s/",
 		cfg.DeviceName, cfg.DeviceID, cfg.Expose, cfg.Server)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if err := app.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+	if err := runPlatform(app, cfg.Server); err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("[peer] 已停止: %v", err)
 		if strings.Contains(err.Error(), "解绑") || strings.Contains(err.Error(), "令牌已失效") {
 			cfg.DeviceToken = ""
@@ -192,7 +197,7 @@ func main() {
 			_ = peer.SaveConfig(cfgPath, cfg)
 			log.Printf("[peer] 已清除失效凭证，下次运行将重新引导登录绑定")
 		}
-		peer.PauseBeforeExitIfWindows(interactive)
+		showMessage("MeshLink 已停止，请查看 p2p-peer.log。")
 		os.Exit(1)
 	}
 }

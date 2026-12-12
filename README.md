@@ -44,12 +44,12 @@ cp .env.example .env
 
 ```bash
 mkdir -p data && chown 65534:65534 data
-SERVER_URL=https://example.com/_p2p docker compose up -d --build
+SERVER_URL=https://p2p.example.com docker compose up -d --build
 ```
 
 ### 3. 配置 Nginx 443 反代
 
-参考 [`nginx.example.conf`](./nginx.example.conf)，将 `/_p2p/` 转发到 `127.0.0.1:8080`（需开启 WebSocket `Upgrade` 与 `proxy_buffering off`）。完成后即可在浏览器访问 `https://example.com/_p2p/` 登录控制台。
+参考 [`nginx.example.conf`](./nginx.example.conf)，将独立域名 `p2p.example.com` 的根路径转发到 `127.0.0.1:8080`（需开启 WebSocket `Upgrade` 与 `proxy_buffering off`），并设置 `WS_PREFIX=/`。完成后即可在浏览器访问 `https://p2p.example.com/` 登录控制台。
 
 ## 客户端使用
 
@@ -61,15 +61,21 @@ SERVER_URL=https://example.com/_p2p docker compose up -d --build
 2. 首次启动会自动检测本机已监听的 `22`（SSH）与 `3389`（RDP）服务，并自动打开浏览器授权页面；
 3. 在浏览器点击「批准加入」后，凭证自动保存至同目录 `p2p-config.json`，以后双击即可自动连接组网。
 
+Windows 客户端在系统托盘运行。右键图标可打开日志目录、重新打洞或退出。`p2p-peer.log` 位于程序同目录，每次启动都会重新写入。
+
+### Android（ARM64）
+
+已绑定设备打开 MeshLink 时会自动检查并下载更新，安装由 Android 系统确认。发布新版时，GitHub Actions 需要使用和上一版相同的发布签名，并递增 `versionCode`。
+
 ### Linux（x86_64 / ARM64）
 
 ```bash
 chmod +x p2p-peer
 # 方式一：终端获取 8 位授权码，在任意浏览器控制台批准
-./p2p-peer -server https://example.com/_p2p
+./p2p-peer -server https://p2p.example.com
 
 # 方式二：无浏览器环境直接命令行登录绑定（仅首次需要）
-./p2p-peer -server https://example.com/_p2p -user admin -pass "your-password"
+./p2p-peer -server https://p2p.example.com -user admin -pass "your-password"
 ```
 
 ### 自定义本机暴露端口
@@ -78,7 +84,7 @@ chmod +x p2p-peer
 
 ```json
 {
-  "server": "https://example.com/_p2p",
+  "server": "https://p2p.example.com",
   "auto_map": true,
   "expose": [
     { "name": "ssh", "target": "127.0.0.1:22" },
@@ -97,7 +103,7 @@ chmod +x p2p-peer
 
 ```bash
 make test
-make build SERVER_URL=https://example.com/_p2p
+make build SERVER_URL=https://p2p.example.com
 ```
 
 ## License

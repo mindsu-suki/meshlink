@@ -3,24 +3,17 @@
 package main
 
 import (
-	"errors"
 	"os"
 	"os/exec"
+	"strconv"
+	"syscall"
 )
 
+// relaunchUpdated starts the replaced build as a detached process that waits
+// for this one to exit, then returns so the caller can exit right away.
 func relaunchUpdated(exePath string, args []string) error {
-	cmd := exec.Command(exePath, args...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd := exec.Command(exePath, append([]string{relaunchFlag, strconv.Itoa(os.Getpid())}, args...)...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	cmd.Env = envWithSkipUpdate()
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			os.Exit(exitErr.ExitCode())
-		}
-		return err
-	}
-	os.Exit(0)
-	return nil
+	return cmd.Start()
 }

@@ -95,28 +95,20 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          KS_FILE="$RUNNER_TEMP/meshlink-release.keystore"
-          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
-            echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
-            echo "KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "KEY_ALIAS=${ANDROID_KEY_ALIAS:-meshlink}" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
-          else
-            keytool -genkeypair -v \
-              -keystore "$KS_FILE" \
-              -alias meshlink \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -storepass meshlink-ci-store \
-              -keypass meshlink-ci-store \
-              -dname "CN=MeshLink, OU=Mobile, O=MeshLink, L=NA, ST=NA, C=US"
-            echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
-            echo "KEYSTORE_PASSWORD=meshlink-ci-store" >> "$GITHUB_ENV"
-            echo "KEY_ALIAS=meshlink" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=meshlink-ci-store" >> "$GITHUB_ENV"
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo '::error::Configure ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD in repository secrets.'
+            exit 1
           fi
+          KS_FILE="$RUNNER_TEMP/meshlink-release.keystore"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_FILE"
+          keytool -list \
+            -keystore "$KS_FILE" \
+            -storepass "$ANDROID_KEYSTORE_PASSWORD" \
+            -alias "${ANDROID_KEY_ALIAS:-meshlink}" >/dev/null
+          echo "KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=${ANDROID_KEY_ALIAS:-meshlink}" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
 
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
@@ -135,6 +127,13 @@ jobs:
           cp app/build/outputs/apk/release/app-release.apk "$OUT_DIR/meshlink-android-${ABI_TAG}.apk"
           (cd "$OUT_DIR" && sha256sum "meshlink-android-${ABI_TAG}.apk" > SHA256SUMS.txt)
           ls -lh "$OUT_DIR"
+
+      - name: Verify signed APK
+        working-directory: android
+        run: |
+          APK="$GITHUB_WORKSPACE/apk-out/meshlink-android-${{ inputs.abi || 'arm64' }}.apk"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs "$APK"
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" | sed -n '1,3p'
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
