@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"strconv"
+
+	"github.com/mindsu-suki/meshlink/internal/peer"
 )
 
 const (
@@ -27,4 +29,13 @@ func statusText(connected bool, onlinePeers int) string {
 		return "未连接 · 正在重试"
 	}
 	return fmt.Sprintf("已连接 · %d 台对端在线", onlinePeers)
+}
+
+type platformOptions struct {
+	Settings     clientSettings
+	SettingsPath string
+	SelfExe      string
+	Args         []string
+	Connect      func() (*peer.App, error)
+	CheckUpdate  func() (bool, error)
 }

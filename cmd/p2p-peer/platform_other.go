@@ -22,7 +22,10 @@ func showMessage(string) {}
 
 // runPlatform keeps the engine in the foreground until the process is
 // interrupted, which is how terminal platforms stop the client.
-func runPlatform(app *peer.App, _ string) error {
+func runPlatform(app *peer.App, _ string, _ platformOptions) error {
+	if app == nil {
+		return nil
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return app.Run(ctx)

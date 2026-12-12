@@ -51,6 +51,32 @@ func main() {
 	}
 	cleanupOldBinary(selfExe)
 
+	settings := defaultClientSettings()
+	settingsPath := clientSettingsPath(selfExe)
+	if runtime.GOOS == "windows" && settingsPath != "" {
+		loaded, settingsExist, settingsErr := loadClientSettings(settingsPath)
+		if settingsErr != nil {
+			log.Printf("[settings] 读取设置失败，使用默认值: %v", settingsErr)
+			showMessage("读取设置失败，请查看 p2p-peer.log。")
+		} else {
+			settings = loaded
+			if !settingsExist && isAutoStartEnabled(selfExe, args) {
+				settings.AutoStart = true
+			}
+		}
+		if err := setAutoStart(settings.AutoStart, selfExe, args); err != nil {
+			log.Printf("[settings] 同步开机自启失败: %v", err)
+			showMessage("同步开机自启失败，请查看 p2p-peer.log。")
+			settings.AutoStart = isAutoStartEnabled(selfExe, args)
+		}
+		if err := saveClientSettings(settingsPath, settings); err != nil {
+			log.Printf("[settings] 保存设置失败: %v", err)
+		}
+	}
+	if *noAutoUpdate || strings.EqualFold(os.Getenv("P2P_NO_AUTO_UPDATE"), "true") || os.Getenv("P2P_NO_AUTO_UPDATE") == "1" {
+		settings.AutoUpdate = false
+	}
+
 	cfgPath := *configFlag
 	if cfgPath == "" {
 		cfgPath = peer.DefaultConfigPath()
@@ -108,54 +134,89 @@ func main() {
 		os.Exit(1)
 	}
 
-	if cfg.DeviceToken == "" || cfg.DeviceID == "" || *relogin {
+	ensureAuthenticated := func() error {
+		if cfg.DeviceToken != "" && cfg.DeviceID != "" && !*relogin {
+			return nil
+		}
 		var devID, devName, devTok, accKey, uname string
+		var authErr error
 		if *userFlag != "" && *passFlag != "" {
 			log.Printf("[auth] 正在使用账号 %s 绑定设备 %s ...", *userFlag, cfg.DeviceName)
-			devID, devName, devTok, accKey, uname, err = peer.LoginDirect(cfg.Server, *userFlag, *passFlag, cfg.DeviceName)
+			devID, devName, devTok, accKey, uname, authErr = peer.LoginDirect(cfg.Server, *userFlag, *passFlag, cfg.DeviceName)
 		} else {
-			devID, devName, devTok, accKey, uname, err = peer.LoginViaBrowserCode(cfg.Server, cfg.DeviceName, !*noBrowser)
+			devID, devName, devTok, accKey, uname, authErr = peer.LoginViaBrowserCode(cfg.Server, cfg.DeviceName, !*noBrowser)
 		}
-		if err != nil {
-			log.Printf("[auth] 设备绑定失败: %v", err)
-			showMessage("绑定失败，请查看 p2p-peer.log。")
-			os.Exit(1)
+		if authErr != nil {
+			return authErr
 		}
 		cfg.DeviceID = devID
 		cfg.DeviceName = devName
 		cfg.DeviceToken = devTok
 		cfg.AccountKey = accKey
 		cfg.Username = uname
+		*relogin = false
 		if err := peer.SaveConfig(cfgPath, cfg); err != nil {
 			log.Printf("[warn] 保存配置到 %s 失败: %v", cfgPath, err)
 		} else {
-			log.Printf("[auth] 绑定成功！账号=%s 设备=%s(%s)，配置已保存至 %s（下次打开将自动连接）", uname, devName, devID, cfgPath)
+			log.Printf("[auth] 绑定成功！账号=%s 设备=%s(%s)，配置已保存至 %s", uname, devName, devID, cfgPath)
 		}
-	} else if *exposeFlag != "" || *serverFlag != "" {
+		return nil
+	}
+
+	newPeerApp := func() (*peer.App, error) {
+		var stuns []string
+		if *stunList != "" {
+			for _, value := range strings.Split(*stunList, ",") {
+				if value = strings.TrimSpace(value); value != "" {
+					stuns = append(stuns, value)
+				}
+			}
+		}
+		return peer.NewApp(cfg, peer.Options{
+			STUNs:        stuns,
+			PunchTimeout: *punchTimeout,
+			DisableUDP:   *disableUDP,
+			ConfigPath:   cfgPath,
+		})
+	}
+
+	performUpdate := func() (bool, string, error) {
+		if selfExe == "" {
+			return false, "", nil
+		}
+		return checkAndSelfUpdate(cfg.Server, cfg.DeviceToken, selfExe, runtime.GOOS, runtime.GOARCH)
+	}
+
+	relaunch := func() error {
+		return relaunchUpdated(selfExe, args)
+	}
+
+	if *exposeFlag != "" || *serverFlag != "" {
 		_ = peer.SaveConfig(cfgPath, cfg)
 	}
 
-	// Auto-update on startup (or explicit -update command)
-	if selfExe != "" && (*updateOnly || (!*noAutoUpdate && os.Getenv("P2P_SKIP_UPDATE") != "1")) {
-		updated, newSHA, uErr := checkAndSelfUpdate(cfg.Server, cfg.DeviceToken, selfExe, runtime.GOOS, runtime.GOARCH)
-		if *updateOnly {
-			if uErr != nil {
-				log.Printf("[update] 更新失败: %v", uErr)
-				showMessage("更新失败，请查看 p2p-peer.log。")
-				os.Exit(1)
-			}
-			if updated {
-				log.Printf("[update] 已更新至最新版本 (SHA256 %s)", shortHash(newSHA))
-			} else {
-				log.Printf("[update] 当前已是最新版本 (SHA256 %s)", shortHash(newSHA))
-			}
-			return
+	if *updateOnly {
+		updated, newSHA, updateErr := performUpdate()
+		if updateErr != nil {
+			log.Printf("[update] 更新失败: %v", updateErr)
+			showMessage("更新失败，请查看 p2p-peer.log。")
+			os.Exit(1)
 		}
-		if uErr != nil {
-			log.Printf("[update] 检查/自动更新跳过: %v（将继续运行当前版本）", uErr)
+		if updated {
+			log.Printf("[update] 已更新至最新版本 (SHA256 %s)", shortHash(newSHA))
+		} else {
+			log.Printf("[update] 当前已是最新版本 (SHA256 %s)", shortHash(newSHA))
+		}
+		return
+	}
+
+	if settings.AutoUpdate && cfg.DeviceToken != "" && os.Getenv("P2P_SKIP_UPDATE") != "1" {
+		updated, newSHA, updateErr := performUpdate()
+		if updateErr != nil {
+			log.Printf("[update] 检查/自动更新跳过: %v（将继续运行当前版本）", updateErr)
 		} else if updated {
 			log.Printf("[update] 更新完成 (SHA256 %s)，正在自动拉起新版本...", shortHash(newSHA))
-			if err := relaunchUpdated(selfExe, args); err != nil {
+			if err := relaunch(); err != nil {
 				log.Printf("[update] 自动拉起新版本失败: %v（请手动重新打开程序）", err)
 				showMessage("请重新双击 MeshLink 启动新版。")
 				os.Exit(1)
@@ -164,32 +225,53 @@ func main() {
 		}
 	}
 
-	var stuns []string
-	if *stunList != "" {
-		for _, s := range strings.Split(*stunList, ",") {
-			if s = strings.TrimSpace(s); s != "" {
-				stuns = append(stuns, s)
-			}
+	var app *peer.App
+	if settings.AutoConnect {
+		if err := ensureAuthenticated(); err != nil {
+			log.Printf("[auth] 设备绑定失败: %v", err)
+			showMessage("绑定失败，请查看 p2p-peer.log。")
+			os.Exit(1)
+		}
+		app, err = newPeerApp()
+		if err != nil {
+			log.Printf("初始化客户端失败: %v", err)
+			showMessage("启动失败，请查看 p2p-peer.log。")
+			os.Exit(1)
 		}
 	}
-
-	app, err := peer.NewApp(cfg, peer.Options{
-		STUNs:        stuns,
-		PunchTimeout: *punchTimeout,
-		DisableUDP:   *disableUDP,
-		ConfigPath:   cfgPath,
-	})
-	if err != nil {
-		log.Printf("初始化客户端失败: %v", err)
-		showMessage("启动失败，请查看 p2p-peer.log。")
-		os.Exit(1)
-	}
-	defer app.Close()
 
 	log.Printf("[peer] MeshLink 已启动 | 设备=%s (%s) | 暴露服务=%v | 控制台=%s/",
 		cfg.DeviceName, cfg.DeviceID, cfg.Expose, cfg.Server)
 
-	if err := runPlatform(app, cfg.Server); err != nil && !errors.Is(err, context.Canceled) {
+	platformOpts := platformOptions{
+		Settings:     settings,
+		SettingsPath: settingsPath,
+		SelfExe:      selfExe,
+		Args:         args,
+		Connect: func() (*peer.App, error) {
+			if err := ensureAuthenticated(); err != nil {
+				return nil, err
+			}
+			return newPeerApp()
+		},
+		CheckUpdate: func() (bool, error) {
+			if cfg.DeviceToken == "" {
+				return false, errors.New("请先连接并绑定设备")
+			}
+			updated, _, updateErr := performUpdate()
+			if updateErr != nil {
+				return false, updateErr
+			}
+			if updated {
+				if err := relaunch(); err != nil {
+					return false, err
+				}
+			}
+			return updated, nil
+		},
+	}
+
+	if err := runPlatform(app, cfg.Server, platformOpts); err != nil && !errors.Is(err, context.Canceled) {
 		log.Printf("[peer] 已停止: %v", err)
 		if strings.Contains(err.Error(), "解绑") || strings.Contains(err.Error(), "令牌已失效") {
 			cfg.DeviceToken = ""

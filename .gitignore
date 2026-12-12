@@ -2,6 +2,7 @@
 data/
 dist/
 p2p-config.json
+p2p-peer-settings.json
 *.exe
 *.log
 .DS_Store
