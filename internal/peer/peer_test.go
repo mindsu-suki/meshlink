@@ -20,6 +20,7 @@ import (
 	"github.com/mindsu-suki/meshlink/internal/store"
 
 	"github.com/gorilla/websocket"
+	"github.com/quic-go/quic-go"
 )
 
 // startLocalSTUN runs an RFC 5389 XOR-MAPPED-ADDRESS STUN server on 127.0.0.1:0
@@ -642,6 +643,17 @@ func TestUDPRebindRotatesPortAndAutoTriggersOnFailures(t *testing.T) {
 	// 1. Initial P2P connection established
 	waitP2P("initial")
 	origPortA := appA.getUDP().rawUDP.LocalAddr().String()
+	appA.meshMu.RLock()
+	active := appA.peers[devB.ID].getQUIC()
+	appA.meshMu.RUnlock()
+	appA.handleRepunchRequest()
+	appA.maybeRebindUDP(ctx, "failing-peer", 2, true)
+	appA.meshMu.RLock()
+	stillActive := appA.peers[devB.ID].getQUIC() == active
+	appA.meshMu.RUnlock()
+	if !stillActive || appA.getUDP().rawUDP.LocalAddr().String() != origPortA {
+		t.Fatal("repunch or automatic port recovery interrupted a healthy direct link")
+	}
 
 	// 2. Simulate half-open drop on responder B and verify initiator A honors punch_go
 	appA.meshMu.RLock()
@@ -716,6 +728,71 @@ func TestUDPRebindRotatesPortAndAutoTriggersOnFailures(t *testing.T) {
 	got, err := io.ReadAll(stream)
 	if err != nil || string(got) != "ECHO-REBIND:ping" {
 		t.Fatalf("post-rebind echo mismatch: data=%q err=%v", string(got), err)
+	}
+}
+
+func TestQUICCandidatesWaitForSelection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	initiator, err := newPeerApp(&PeerConfig{DeviceID: "first", AccountKey: "test-key"}, peerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(initiator.Close)
+	responder, err := newPeerApp(&PeerConfig{DeviceID: "second", AccountKey: "test-key"}, peerOptions{punchTimeout: 250 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(responder.Close)
+	link := newPeerLink(proto.PeerInfo{ID: "first", Online: true, CertSHA256: initiator.certHex})
+	responder.peers["first"] = link
+	responder.certToPeer[initiator.certHex] = "first"
+	local := initiator.getUDP()
+	remote := responder.getUDP()
+	endpoint := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: remote.rawUDP.LocalAddr().(*net.UDPAddr).Port}
+	go responder.acceptQUIC(ctx, remote)
+
+	dial := func(protocol string) quic.Connection {
+		t.Helper()
+		tlsConfig := proto.ClientTLSConfig(initiator.cert, responder.certHex)
+		tlsConfig.NextProtos = []string{protocol}
+		conn, err := local.tr.Dial(ctx, endpoint, tlsConfig, defaultPeerQUICConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+
+	legacy := dial(proto.ALPNProtocol)
+	if _, err := initiator.probeQUICOnce(ctx, legacy, time.Second); err != nil {
+		t.Fatalf("legacy connection did not carry traffic: %v", err)
+	}
+	previous := link.getQUIC()
+	chosen := dial(punchSelectALPN)
+	loser := dial(punchSelectALPN)
+	if _, err := initiator.probeQUICOnce(ctx, legacy, time.Second); err != nil {
+		t.Fatalf("unselected candidates interrupted traffic: %v", err)
+	}
+	if link.getQUIC() != previous {
+		t.Fatal("responder adopted a candidate before selection")
+	}
+	if err := initiator.confirmQUICCandidate(ctx, chosen); err != nil {
+		t.Fatalf("candidate was not acknowledged: %v", err)
+	}
+	if _, err := initiator.probeQUICOnce(ctx, chosen, time.Second); err != nil {
+		t.Fatalf("selected candidate did not carry traffic: %v", err)
+	}
+	selected := link.getQUIC()
+	if selected == nil || selected == previous {
+		t.Fatal("responder did not adopt the selected candidate")
+	}
+	select {
+	case <-loser.Context().Done():
+	case <-ctx.Done():
+		t.Fatal("unselected candidate was not closed")
+	}
+	if link.getQUIC() != selected {
+		t.Fatal("closing the losing candidate replaced the selected connection")
 	}
 }
 

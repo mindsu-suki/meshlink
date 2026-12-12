@@ -190,6 +190,7 @@ type MeshMsg struct {
 	TS             int64            `json:"ts,omitempty"`
 	OS             string           `json:"os,omitempty"`
 	Arch           string           `json:"arch,omitempty"`
+	RepunchSafe    bool             `json:"repunch_safe,omitempty"`
 	UDPAddr        string           `json:"udp_addr,omitempty"`
 	UDPAddrSet     bool             `json:"udp_addr_set,omitempty"`
 	IPv6Addr       string           `json:"ipv6_addr,omitempty"`

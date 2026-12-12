@@ -355,6 +355,64 @@ func TestMeshPairRelayBidirectional(t *testing.T) {
 	checkDir(sessB, "rdp", "fromA:rdp")
 }
 
+func TestRepunchRequiresNonDisruptiveClient(t *testing.T) {
+	srv, _, base := newTestServer(t)
+	u, err := srv.store.AuthenticateUser("admin", "adminpass123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dev, token, _, err := srv.store.BindDevice(u.ID, "Home", "linux", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	login, err := http.Post(base+"/api/auth/login", "application/json", strings.NewReader(`{"username":"admin","password":"adminpass123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	login.Body.Close()
+	if login.StatusCode != http.StatusOK || len(login.Cookies()) == 0 {
+		t.Fatalf("login failed with status %d", login.StatusCode)
+	}
+	wsURL := "ws" + strings.TrimPrefix(base, "http") + "/api/mesh/ws"
+	ws, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": {"Bearer " + token}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	_ = ws.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var msg proto.MeshMsg
+	if err := ws.ReadJSON(&msg); err != nil || msg.Type != "mesh_state" {
+		t.Fatalf("initial mesh state: %q, %v", msg.Type, err)
+	}
+	request := func(wantStatus int) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, base+"/api/devices/"+dev.ID+"/repunch", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(login.Cookies()[0])
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != wantStatus {
+			t.Fatalf("repunch status %d, want %d", resp.StatusCode, wantStatus)
+		}
+	}
+	request(http.StatusConflict)
+	if err := ws.WriteJSON(proto.MeshMsg{Type: "hello", RepunchSafe: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.ReadJSON(&msg); err != nil || msg.Type != "mesh_state" {
+		t.Fatalf("mesh state after hello: %q, %v", msg.Type, err)
+	}
+	request(http.StatusOK)
+	if err := ws.ReadJSON(&msg); err != nil || msg.Type != "repunch" {
+		t.Fatalf("repunch delivery: %q, %v", msg.Type, err)
+	}
+}
+
 func TestLinkConnectedSinceTracking(t *testing.T) {
 	srv, _, base := newTestServer(t)
 	u, err := srv.store.AuthenticateUser("admin", "adminpass123")

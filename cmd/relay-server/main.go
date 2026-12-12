@@ -48,6 +48,7 @@ type livePeer struct {
 	candidates   []proto.Candidate
 	natType      string
 	cert         string
+	repunchSafe  bool
 	stunReported bool
 	exposed      []proto.ExposedService
 	links        []proto.LinkStatus
@@ -1129,12 +1130,20 @@ func (s *appServer) handleDeviceRepunch(w http.ResponseWriter, r *http.Request, 
 	}
 	s.meshMu.RLock()
 	lp := s.peers[u.ID][deviceID]
+	repunchSafe := lp != nil && lp.repunchSafe
 	s.meshMu.RUnlock()
 	if lp == nil {
 		writeErr(w, http.StatusBadRequest, "设备当前离线")
 		return
 	}
-	_ = lp.sendJSON(proto.MeshMsg{Type: "repunch"})
+	if !repunchSafe {
+		writeErr(w, http.StatusConflict, "请更新该设备的客户端后重试未直连链路")
+		return
+	}
+	if err := lp.sendJSON(proto.MeshMsg{Type: "repunch"}); err != nil {
+		writeErr(w, http.StatusServiceUnavailable, "设备连接已断开，未能下发重试指令")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1434,6 +1443,7 @@ func (s *appServer) handleMeshWS(w http.ResponseWriter, r *http.Request) {
 
 		case "hello":
 			s.meshMu.Lock()
+			lp.repunchSafe = msg.RepunchSafe
 			if msg.OS != "" {
 				lp.osName = msg.OS
 			}

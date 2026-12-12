@@ -153,12 +153,12 @@ func (a *peerApp) Snapshot() AppSnapshot {
 	}
 }
 
-// TriggerRepunch resets P2P backoff, rebinds UDP, probes STUN, and retries P2P punching.
+// TriggerRepunch retries online peers without a direct connection.
 func (a *peerApp) TriggerRepunch() {
 	if a.isClosed() {
 		return
 	}
-	go a.handleRepunchRequest(a.runCtxOr(context.Background()))
+	go a.handleRepunchRequest()
 }
 
 // NotifyNetworkChanged refreshes UDP/STUN and reconnects signaling when mobile network switches.
@@ -169,7 +169,7 @@ func (a *peerApp) NotifyNetworkChanged() {
 	go func() {
 		log.Printf("[net] 检测到移动网络切换，正在重建 UDP 与信令连接...")
 		ctx := a.runCtxOr(context.Background())
-		if oldLocal, newLocal, didRebind, err := a.rebindUDP(ctx, true); err == nil && didRebind {
+		if oldLocal, newLocal, didRebind, err := a.rebindUDP(ctx, false); err == nil && didRebind {
 			log.Printf("[net] 网络切换已重建 UDP (%s -> %s)", oldLocal, newLocal)
 		}
 		a.ctrlMu.Lock()
