@@ -175,7 +175,7 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
         tvUpdateStatus.setTextColor(ContextCompat.getColor(this, R.color.status_amber))
         updateJob = launch {
             val result = withContext(Dispatchers.IO) {
-                runCatching { ApkUpdate.fetch(applicationContext) }.getOrNull()
+                runCatching { ApkUpdate.fetch(applicationContext) }
             }
             val apk = result.getOrNull()
             val error = result.exceptionOrNull()
