@@ -19,7 +19,6 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import android.util.Log
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -178,19 +177,19 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
             val result = withContext(Dispatchers.IO) {
                 runCatching { ApkUpdate.fetch(applicationContext) }.getOrNull()
             }
-            result.onSuccess { apk ->
-                if (apk != null) {
-                    tvUpdateStatus.text = "新版已下载，请确认安装"
-                    tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_green))
-                    if (!isFinishing && !isDestroyed) ApkUpdate.prompt(this@MainActivity, apk)
-                } else {
-                    tvUpdateStatus.text = "当前已是最新版本"
-                    tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
-                }
-            }.onFailure { error ->
+            val apk = result.getOrNull()
+            val error = result.exceptionOrNull()
+            if (error != null) {
                 Log.w("MeshLinkUpdate", "更新检查失败", error)
                 tvUpdateStatus.text = "更新检查失败，点击重试"
                 tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_red))
+            } else if (apk != null) {
+                tvUpdateStatus.text = "新版已下载，请确认安装"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_green))
+                if (!isFinishing && !isDestroyed) ApkUpdate.prompt(this@MainActivity, apk)
+            } else {
+                tvUpdateStatus.text = "当前已是最新版本"
+                tvUpdateStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
             }
         }
     }
