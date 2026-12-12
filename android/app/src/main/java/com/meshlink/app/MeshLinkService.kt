@@ -12,7 +12,9 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -41,45 +43,60 @@ class MeshLinkService : Service() {
         }
 
         fun start(context: Context) {
+            MeshLinkPreferences.setAutoConnect(context, true)
             val intent = Intent(context, MeshLinkService::class.java).apply {
                 action = ACTION_START
             }
-            ContextCompat.startForegroundService(context, intent)
+            runCatching { ContextCompat.startForegroundService(context, intent) }
+                .onFailure { Log.e("MeshLinkService", "start foreground service failed", it) }
         }
 
         fun stop(context: Context) {
+            MeshLinkPreferences.setAutoConnect(context, false)
             val intent = Intent(context, MeshLinkService::class.java).apply {
                 action = ACTION_STOP
             }
             try {
                 context.startService(intent)
             } catch (_: Exception) {
-                Mobile.stop()
+                Thread({ runCatching { Mobile.stop() } }, "MeshLinkStop").start()
             }
         }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var monitorJob: Job? = null
+    private var engineJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastNetworkId: String? = null
     private var lastNotifyMs: Long = 0L
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var stopping = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
+        Log.i("MeshLinkService", "service created")
         ensureNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                MeshLinkPreferences.setAutoConnect(this, false)
+                enterForeground("正在停止 MeshLink...")
                 stopEngineAndSelf()
                 return START_NOT_STICKY
             }
             else -> {
+                stopping = false
+                if (!MeshLinkPreferences.autoConnect(this)) {
+                    enterForeground("MeshLink 未启用")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 enterForeground("正在启动 MeshLink...")
+                acquireWakeLock()
                 startEngine()
                 return START_STICKY
             }
@@ -89,42 +106,82 @@ class MeshLinkService : Service() {
     private fun enterForeground(statusText: String) {
         val notif = buildNotification(statusText)
         val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            }
         } else {
             0
         }
         ServiceCompat.startForeground(this, NOTIF_ID, notif, fgType)
     }
 
-    private fun startEngine() {
-        registerNetworkWatcher()
-        val cfg = configPath(this)
-        serviceScope.launch {
-            try {
-                Mobile.start(cfg)
-                startMonitorLoop()
-            } catch (_: Exception) {
-                stopEngineAndSelf()
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+        wakeLock = runCatching {
+            pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MeshLink:P2P").apply {
+                setReferenceCounted(false)
+                acquire()
             }
-        }
+        }.getOrNull()
     }
 
-    private fun startMonitorLoop() {
-        monitorJob?.cancel()
-        monitorJob = serviceScope.launch {
-            var lastText = ""
-            while (isActive) {
-                if (!Mobile.isRunning()) {
-                    stopEngineAndSelf()
+    private fun releaseWakeLock() {
+        wakeLock?.let { lock ->
+            if (lock.isHeld) lock.release()
+        }
+        wakeLock = null
+    }
+
+    private fun startEngine() {
+        if (engineJob?.isActive == true) return
+        if (!MeshLinkPreferences.hasBinding(this)) {
+            MeshLinkPreferences.setAutoConnect(this, false)
+            stopEngineAndSelf()
+            return
+        }
+        registerNetworkWatcher()
+        val cfg = configPath(this)
+        engineJob = serviceScope.launch {
+            var retryDelayMs = 3000L
+            while (isActive && MeshLinkPreferences.autoConnect(this@MeshLinkService)) {
+                val started = try {
+                    Mobile.start(cfg)
+                    Mobile.isRunning()
+                } catch (error: Exception) {
+                    Log.e("MeshLinkService", "engine start failed", error)
+                    false
+                }
+                if (started) {
+                    Log.i("MeshLinkService", "engine started")
+                    retryDelayMs = 3000L
+                    var lastNotification = ""
+                    while (isActive && Mobile.isRunning() &&
+                        MeshLinkPreferences.autoConnect(this@MeshLinkService)
+                    ) {
+                        val status = buildStatusLine()
+                        if (status != lastNotification) {
+                            lastNotification = status
+                            updateNotification(status)
+                        }
+                        delay(3000L)
+                    }
+                }
+                if (!isActive || !MeshLinkPreferences.autoConnect(this@MeshLinkService)) break
+                val state = runCatching { JSONObject(Mobile.getStateJSON()).optString("state") }
+                    .getOrDefault("error")
+                if (state == "revoked" || !MeshLinkPreferences.hasBinding(this@MeshLinkService)) {
+                    MeshLinkPreferences.setAutoConnect(this@MeshLinkService, false)
                     break
                 }
-                val text = buildStatusLine()
-                if (text != lastText) {
-                    lastText = text
-                    updateNotification(text)
-                }
-                delay(3000L)
+                updateNotification("连接中断，${retryDelayMs / 1000L} 秒后自动恢复...")
+                Log.w("MeshLinkService", "engine stopped; retrying in ${retryDelayMs}ms")
+                delay(retryDelayMs)
+                retryDelayMs = (retryDelayMs * 2).coerceAtMost(30000L)
             }
+            stopEngineAndSelf()
         }
     }
 
@@ -157,14 +214,18 @@ class MeshLinkService : Service() {
     }
 
     private fun stopEngineAndSelf() {
-        monitorJob?.cancel()
-        monitorJob = null
+        if (stopping) return
+        stopping = true
+        engineJob?.cancel()
+        engineJob = null
         unregisterNetworkWatcher()
+        releaseWakeLock()
         serviceScope.launch {
             try {
                 Mobile.stop()
             } catch (_: Exception) {
             }
+            Log.i("MeshLinkService", "engine stopped")
             ServiceCompat.stopForeground(this@MeshLinkService, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -244,8 +305,10 @@ class MeshLinkService : Service() {
             .setSmallIcon(R.drawable.ic_notif_mesh)
             .setContentTitle("MeshLink")
             .setContentText(contentText)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setContentIntent(openPi)
             .addAction(0, "停止", stopPi)
             .build()
@@ -257,9 +320,12 @@ class MeshLinkService : Service() {
     }
 
     override fun onDestroy() {
-        monitorJob?.cancel()
+        Log.i("MeshLinkService", "service destroyed")
+        engineJob?.cancel()
         unregisterNetworkWatcher()
+        releaseWakeLock()
         serviceScope.cancel()
+        Thread({ runCatching { Mobile.stop() } }, "MeshLinkShutdown").start()
         super.onDestroy()
     }
 }

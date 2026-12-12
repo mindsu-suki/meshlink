@@ -65,7 +65,11 @@ Windows 客户端在系统托盘运行。右键图标可勾选或取消「开机
 
 ### Android（ARM64）
 
-已绑定设备打开 MeshLink 时会自动检查并下载更新，安装由 Android 系统确认。发布新版时，GitHub Actions 需要使用和上一版相同的发布签名，并递增 `versionCode`。
+已绑定设备打开 MeshLink 时会自动检查并下载更新，安装由 Android 系统确认。服务以前台服务方式保持 P2P 信令、UDP 打洞和端口转发；连接中断后会自动恢复，开机或应用升级后也会在已绑定且未主动停止时重新启动。
+
+如果手机退后台后断开，请打开 MeshLink 的「后台设置」，分别允许「关闭电池优化」和「系统自启动」。ColorOS、OriginOS、HyperOS、MagicOS 等系统还需在最近任务中锁定 MeshLink，并在系统设置中允许后台运行。仅开启应用内的“自动连接”不能绕过厂商系统的冻结策略。
+
+发布新版时，GitHub Actions 需要使用和上一版相同的发布签名，并递增 `versionCode`。
 
 ### Linux（x86_64 / ARM64）
 

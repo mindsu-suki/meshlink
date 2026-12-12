@@ -1,16 +1,15 @@
 package com.meshlink.app
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import android.view.LayoutInflater
@@ -108,6 +107,11 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
 
     override fun onResume() {
         super.onResume()
+        if (isBound && MeshLinkPreferences.autoConnect(this) &&
+            MeshLinkPreferences.hasBinding(this) && !Mobile.isRunning()
+        ) {
+            MeshLinkService.start(this)
+        }
         startRefreshLoop()
         checkForUpdate()
     }
@@ -264,7 +268,7 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
             toast("已触发重新打洞")
         }
 
-        btnBattery.setOnClickListener { openBatteryWhitelist() }
+        btnBattery.setOnClickListener { showBackgroundSettings() }
 
         btnLogout.setOnClickListener {
             AlertDialog.Builder(this)
@@ -540,7 +544,7 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
                 tvStatusBadge.text = "已连接"
                 tvStatusBadge.setBackgroundResource(R.drawable.bg_pill_green)
                 tvStatusBadge.setTextColor(ContextCompat.getColor(this, R.color.status_green))
-                tvSubtitle.text = "前台服务保活中 · 切到 RDP 不会断连"
+                tvSubtitle.text = "前台服务运行中 · 退后台需允许自启动"
             }
             state == "connecting" -> {
                 tvStatusBadge.text = "连接中"
@@ -706,25 +710,102 @@ class MainActivity : AppCompatActivity(), CoroutineScope by MainScope() {
         }
     }
 
-    @SuppressLint("BatteryLife")
-    private fun openBatteryWhitelist() {
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        if (pm != null && pm.isIgnoringBatteryOptimizations(packageName)) {
-            toast("已开启后台电池白名单，无需重复设置")
-            return
-        }
-        try {
-            val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:$packageName")
-            }
-            startActivity(intent)
-        } catch (_: Exception) {
+    private fun showBackgroundSettings() {
+        val options = mutableListOf<String>()
+        val actions = mutableListOf<() -> Unit>()
+        options += "关闭电池优化"
+        actions += {
             try {
-                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:$packageName")
+                }
+                startActivity(intent)
             } catch (_: Exception) {
                 toast("请在系统设置中将 MeshLink 设为「无限制」后台运行")
             }
         }
+
+        val autoStartIntents = autoStartSettingsIntents()
+        if (autoStartIntents.isNotEmpty()) {
+            options += "允许系统自启动"
+            actions += { openFirstAvailable(autoStartIntents) }
+        }
+
+        options += "应用后台运行设置"
+        actions += {
+            openFirstAvailable(
+                listOf(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+            )
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("保持后台连接")
+            .setItems(options.toTypedArray()) { _, which -> actions[which]() }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun openFirstAvailable(intents: List<Intent>) {
+        for (intent in intents) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (runCatching { startActivity(intent) }.isSuccess) return
+        }
+        toast("请手动在系统设置中允许 MeshLink 自启动和后台运行")
+    }
+
+    private fun autoStartSettingsIntents(): List<Intent> {
+        val manufacturer = Build.MANUFACTURER?.lowercase(Locale.US).orEmpty()
+        val candidates = mutableListOf<Intent>()
+        when {
+            manufacturer.contains("oppo") || manufacturer.contains("oneplus") || manufacturer.contains("realme") -> {
+                candidates += Intent("com.coloros.safecenter.permission.START_ACTIVITY")
+                candidates += Intent("com.oppo.safe.permission.START_ACTIVITY")
+                candidates += Intent("com.coloros.safecenter.permission.AppPermissionActivity")
+                candidates += Intent("com.oppo.permission.safe.auto_start")
+                candidates += componentIntent(
+                    "com.coloros.safecenter",
+                    "com.coloros.safecenter.permission.startup.StartupAppListActivity"
+                )
+                candidates += componentIntent(
+                    "com.coloros.safecenter",
+                    "com.coloros.safecenter.permission.startupapp.StartupAppListActivity"
+                )
+                candidates += componentIntent(
+                    "com.oplus.safecenter",
+                    "com.oplus.safecenter.permission.startup.StartupAppListActivity"
+                )
+                candidates += componentIntent(
+                    "com.oplus.appdetail",
+                    "com.oplus.appdetail.opluspermission.autostart.AutoStartActivity"
+                )
+            }
+            manufacturer.contains("xiaomi") || manufacturer.contains("redmi") || manufacturer.contains("poco") -> {
+                candidates += Intent("miui.intent.action.POWER_HIDE_MODE_APP_LIST")
+                candidates += Intent("miui.intent.action.LAB_SECURITY_CENTER")
+                candidates += Intent("com.miui.securitycenter.MainActivity")
+            }
+            manufacturer.contains("huawei") || manufacturer.contains("honor") -> {
+                candidates += Intent("com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity")
+                candidates += Intent("com.huawei.systemmanager.action.STARTUP_MANAGER")
+            }
+            manufacturer.contains("vivo") || manufacturer.contains("iqoo") -> {
+                candidates += Intent("com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity")
+                candidates += Intent("com.vivo.permissionmanager.action.BACKGROUND_START_ACTIVITY")
+                candidates += Intent("com.iqoo.secure.ui.phoneoptimize.BgStartControllActivity")
+            }
+            manufacturer.contains("samsung") -> {
+                candidates += Intent("com.samsung.android.lool.action.BOOT")
+                candidates += Intent("com.samsung.android.sm.ui.battery.BatteryActivity")
+            }
+        }
+        if (manufacturer.isBlank()) {
+            candidates += Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        }
+        return candidates
+    }
+
+    private fun componentIntent(packageName: String, className: String): Intent {
+        return Intent().setComponent(ComponentName(packageName, className))
     }
 
     private fun copyText(label: String, text: String, successToast: String) {
