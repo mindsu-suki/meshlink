@@ -1,17 +1,22 @@
 services:
-  meshlink:
+  meshlink-server:
+    image: meshlink-server:local
+    container_name: meshlink-server
     build:
       context: .
       args:
-        # Optional: bake your public relay URL into prebuilt client binaries served in the Web UI
         SERVER_URL: ${SERVER_URL:-https://p2p.example.com}
-    container_name: meshlink-relay
     restart: unless-stopped
     mem_limit: 128m
     pids_limit: 256
     env_file:
       - .env
-    ports:
-      - "127.0.0.1:8080:8080"
     volumes:
       - ./data:/data
+      - ./dist/meshlink-android-arm64.apk:/downloads/meshlink-android-arm64.apk:ro
+    networks:
+      - reslang_default
+
+networks:
+  reslang_default:
+    external: true
