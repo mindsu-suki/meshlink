@@ -242,6 +242,13 @@ func (s *Store) CheckRateLimit(ip string, maxAttempts int, window time.Duration)
 	cutoff := now.Add(-window)
 	s.rateMu.Lock()
 	defer s.rateMu.Unlock()
+	if len(s.rates) > 1024 {
+		for k, e := range s.rates {
+			if len(e.attempts) == 0 || !e.attempts[len(e.attempts)-1].After(cutoff) {
+				delete(s.rates, k)
+			}
+		}
+	}
 	ent, ok := s.rates[ip]
 	if !ok {
 		return nil
@@ -251,6 +258,10 @@ func (s *Store) CheckRateLimit(ip string, maxAttempts int, window time.Duration)
 		if t.After(cutoff) {
 			kept = append(kept, t)
 		}
+	}
+	if len(kept) == 0 {
+		delete(s.rates, ip)
+		return nil
 	}
 	ent.attempts = kept
 	if len(kept) >= maxAttempts {

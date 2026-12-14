@@ -262,19 +262,28 @@ func randomNonce() string {
 	return hex.EncodeToString(b[:])
 }
 
+func isTrustedProxy(remoteHost string) bool {
+	ip := net.ParseIP(remoteHost)
+	return ip != nil && (ip.IsLoopback() || ip.IsPrivate())
+}
+
 func clientIP(r *http.Request) string {
-	if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-		return xri
+	remoteHost, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		remoteHost = r.RemoteAddr
 	}
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		return strings.TrimSpace(parts[0])
+	if isTrustedProxy(remoteHost) {
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); net.ParseIP(xri) != nil {
+			return xri
+		}
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			candidate := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if net.ParseIP(candidate) != nil {
+				return candidate
+			}
+		}
 	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err == nil {
-		return host
-	}
-	return r.RemoteAddr
+	return remoteHost
 }
 
 func isHTTPS(r *http.Request) bool {
