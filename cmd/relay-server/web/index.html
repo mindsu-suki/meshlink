@@ -2259,6 +2259,26 @@ tbody tr.selected { background: var(--relay-tint); }
     return `M ${x1} ${anchorY} C ${x1} ${controlY} ${x2} ${controlY} ${x2} ${anchorY}`;
   }
 
+  // Exact point & tangent angle (degrees) along edgeCurve at parameter t in (0, 1).
+  function edgeCurvePoint(x1, x2, anchorY, apexY, t) {
+    const controlY = (apexY - 0.25 * anchorY) / 0.75;
+    const u = 1 - t;
+    const x = (u * u * u + 3 * u * u * t) * x1 + (3 * u * t * t + t * t * t) * x2;
+    const y = (u * u * u + t * t * t) * anchorY + 3 * u * t * controlY;
+    const dx = 6 * u * t * (x2 - x1);
+    const dy = 3 * (1 - 2 * t) * (controlY - anchorY);
+    const deg = Math.atan2(dy, dx) * 180 / Math.PI;
+    return { x, y, deg };
+  }
+
+  function edgeArrowMarkup(x1, x2, anchorY, apexY, color, opacity = 1) {
+    const pt = edgeCurvePoint(x1, x2, anchorY, apexY, 0.84);
+    const op = opacity < 1 ? ` opacity="${opacity}"` : '';
+    return `<g transform="translate(${pt.x.toFixed(1)},${pt.y.toFixed(1)}) rotate(${pt.deg.toFixed(1)})"${op}>
+      <path d="M -5 -3.6 L 4.5 0 L -5 3.6 L -2.6 0 Z" fill="${color}"/>
+    </g>`;
+  }
+
   function linkLabelMarkup(lk, kind, x, y) {
     const palette = kind === 'p2p'
       ? { ink: 'var(--p2p)', tint: 'var(--p2p-tint)', line: 'var(--p2p-line)' }
@@ -2331,20 +2351,7 @@ tbody tr.selected { background: var(--relay-tint); }
     const hubLabel = hubHost.length > 28 ? hubHost.slice(0, 27) + '…' : hubHost;
     const animate = !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
-    let out = `<defs>
-      <marker id="topoArrowP2P" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--p2p)"/>
-      </marker>
-      <marker id="topoArrowRelay" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--relay)"/>
-      </marker>
-      <marker id="topoArrowPending" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--line-strong)"/>
-      </marker>
-      <marker id="topoArrowClosed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--danger)"/>
-      </marker>
-    </defs>`;
+    let out = '';
     const labels = [];
     const devMap = new Map(state.devices.map(d => [d.id, d]));
 
@@ -2368,9 +2375,9 @@ tbody tr.selected { background: var(--relay-tint); }
       const pFrom = devPos.get(fromId), pTo = devPos.get(toId);
       const dPath = edgeCurve(pFrom.x, pTo.x, anchorY, apexY);
       const dRev = edgeCurve(pTo.x, pFrom.x, anchorY, apexY);
-      const markerAttr = (id) => bidirectional ? '' : ` marker-end="url(#${id})"`;
       if (kind === 'p2p') {
-        out += `<path d="${dPath}" fill="none" stroke="var(--p2p)" stroke-width="2"${markerAttr('topoArrowP2P')}/>`;
+        out += `<path d="${dPath}" fill="none" stroke="var(--p2p)" stroke-width="2"/>`;
+        if (!bidirectional) out += edgeArrowMarkup(pFrom.x, pTo.x, anchorY, apexY, 'var(--p2p)');
         if (animate) {
           out += `<circle r="3.2" fill="var(--p2p)"><animateMotion dur="2.2s" repeatCount="indefinite" path="${dPath}"/></circle>`;
           if (bidirectional) {
@@ -2378,7 +2385,8 @@ tbody tr.selected { background: var(--relay-tint); }
           }
         }
       } else if (kind === 'relay') {
-        out += `<path d="${dPath}" fill="none" stroke="var(--relay)" stroke-width="1.8" stroke-dasharray="5 5"${markerAttr('topoArrowRelay')}/>`;
+        out += `<path d="${dPath}" fill="none" stroke="var(--relay)" stroke-width="1.8" stroke-dasharray="5 5"/>`;
+        if (!bidirectional) out += edgeArrowMarkup(pFrom.x, pTo.x, anchorY, apexY, 'var(--relay)');
         if (animate) {
           out += `<circle r="2.8" fill="var(--relay)"><animateMotion dur="3s" repeatCount="indefinite" path="${dPath}"/></circle>`;
           if (bidirectional) {
@@ -2386,9 +2394,11 @@ tbody tr.selected { background: var(--relay-tint); }
           }
         }
       } else if (kind === 'disconnected') {
-        out += `<path d="${dPath}" fill="none" stroke="var(--danger)" stroke-width="1.5" stroke-dasharray="2 5" opacity="0.72"${markerAttr('topoArrowClosed')}/>`;
+        out += `<path d="${dPath}" fill="none" stroke="var(--danger)" stroke-width="1.5" stroke-dasharray="2 5" opacity="0.72"/>`;
+        if (!bidirectional) out += edgeArrowMarkup(pFrom.x, pTo.x, anchorY, apexY, 'var(--danger)', 0.72);
       } else {
-        out += `<path d="${dPath}" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="2 5"${markerAttr('topoArrowPending')}/>`;
+        out += `<path d="${dPath}" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="2 5"/>`;
+        if (!bidirectional) out += edgeArrowMarkup(pFrom.x, pTo.x, anchorY, apexY, 'var(--line-strong)');
       }
       labels.push(linkLabelMarkup(item.lk, kind, (pFrom.x + pTo.x) / 2, apexY));
     };
