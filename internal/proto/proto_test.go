@@ -349,3 +349,37 @@ func TestClassifyPathKind(t *testing.T) {
 		}
 	}
 }
+
+func TestDeviceRoleHelpers(t *testing.T) {
+	if NormalizeDeviceRole("") != RoleBoth || NormalizeDeviceRole("unknown") != RoleBoth {
+		t.Fatal("empty/unknown role must normalize to both")
+	}
+	if !ValidDeviceRole(RoleBoth) || !ValidDeviceRole(RoleConnector) || !ValidDeviceRole(RoleTarget) || ValidDeviceRole("invalid") {
+		t.Fatal("ValidDeviceRole returned unexpected result")
+	}
+
+	type pairCase struct {
+		a, b       string
+		wantLink   bool
+		wantAccess bool // a -> b
+	}
+	cases := []pairCase{
+		{RoleBoth, RoleBoth, true, true},
+		{RoleBoth, RoleConnector, true, false},
+		{RoleBoth, RoleTarget, true, true},
+		{RoleConnector, RoleBoth, true, true},
+		{RoleConnector, RoleConnector, false, false},
+		{RoleConnector, RoleTarget, true, true},
+		{RoleTarget, RoleBoth, true, false},
+		{RoleTarget, RoleConnector, true, false},
+		{RoleTarget, RoleTarget, false, false},
+	}
+	for _, tc := range cases {
+		if got := CanDevicesLink(tc.a, tc.b); got != tc.wantLink {
+			t.Errorf("CanDevicesLink(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.wantLink)
+		}
+		if got := CanDeviceAccess(tc.a, tc.b); got != tc.wantAccess {
+			t.Errorf("CanDeviceAccess(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.wantAccess)
+		}
+	}
+}

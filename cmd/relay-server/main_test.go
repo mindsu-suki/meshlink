@@ -715,3 +715,157 @@ func TestStatusReportDerivesPathKindAndKeepsAttempts(t *testing.T) {
 		t.Fatalf("expected a future attempts timestamp to be dropped, got %d", future.AttemptsAt)
 	}
 }
+
+func TestServerDeviceRolesAndLinkControl(t *testing.T) {
+	srv, ts, base := newTestServer(t)
+
+	// Login as admin
+	resp, err := http.Post(base+"/api/auth/login", "application/json", strings.NewReader(`{"username":"admin","password":"adminpass123"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessCookie := resp.Cookies()[0]
+	resp.Body.Close()
+
+	u, err := srv.store.AuthenticateUser("admin", "adminpass123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devA, tokA, _, err := srv.store.BindDevice(u.ID, "Win-A", "windows", "amd64", "1.1.1.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devB, tokB, _, err := srv.store.BindDevice(u.ID, "Linux-B", "linux", "amd64", "2.2.2.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http") + "/_p2p"
+	dialMesh := func(tok string) *websocket.Conn {
+		t.Helper()
+		hdr := http.Header{"Authorization": []string{"Bearer " + tok}}
+		ws, _, err := websocket.DefaultDialer.Dial(wsBase+"/api/mesh/ws", hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ws.Close() })
+		return ws
+	}
+	wsA := dialMesh(tokA)
+	wsB := dialMesh(tokB)
+
+	_ = wsA.WriteJSON(proto.MeshMsg{Type: "hello", CertSHA256: "certA"})
+	_ = wsB.WriteJSON(proto.MeshMsg{Type: "hello", CertSHA256: "certB"})
+
+	authedReq := func(method, path, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(method, base+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(sessCookie)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	// 1. Update roles via PATCH /api/devices/:id
+	res := authedReq(http.MethodPatch, "/api/devices/"+devA.ID, `{"role":"connector"}`)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("set A connector got %d", res.StatusCode)
+	}
+	res = authedReq(http.MethodPatch, "/api/devices/"+devB.ID, `{"role":"target"}`)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("set B target got %d", res.StatusCode)
+	}
+	res = authedReq(http.MethodPatch, "/api/devices/"+devA.ID, `{"role":"bogus"}`)
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid role got %d want 400", res.StatusCode)
+	}
+
+	// 2. Establish an active 443 WSS relay bridge between A and B
+	sid := "sid-active-cut"
+	hdrA := http.Header{"Authorization": []string{"Bearer " + tokA}}
+	hdrB := http.Header{"Authorization": []string{"Bearer " + tokB}}
+	relayA, _, err := websocket.DefaultDialer.Dial(wsBase+"/api/mesh/relay?sid="+sid+"&target="+devB.ID, hdrA)
+	if err != nil {
+		t.Fatalf("dial relay A failed: %v", err)
+	}
+	defer relayA.Close()
+	relayB, _, err := websocket.DefaultDialer.Dial(wsBase+"/api/mesh/relay?sid="+sid, hdrB)
+	if err != nil {
+		t.Fatalf("dial relay B failed: %v", err)
+	}
+	defer relayB.Close()
+
+	// Wait for TunnelReady on both ends
+	for _, rw := range []*websocket.Conn{relayA, relayB} {
+		_ = rw.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, msg, err := rw.ReadMessage()
+		if err != nil || string(msg) != proto.TunnelReady {
+			t.Fatalf("expected tunnel ready, got %q err=%v", string(msg), err)
+		}
+	}
+
+	// 3. Disconnect A <-> B via POST /api/links/control -> active relay bridge MUST close promptly
+	res = authedReq(http.MethodPost, "/api/links/control", `{"action":"disconnect","device_id":"`+devA.ID+`","peer_device_id":"`+devB.ID+`"}`)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("link disconnect got %d", res.StatusCode)
+	}
+
+	_ = relayA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := relayA.ReadMessage(); err == nil {
+		t.Fatal("expected active relayA websocket to be closed by server after disconnect")
+	}
+
+	// New relay dial must be forbidden (403) while disconnected
+	_, rResp, rErr := websocket.DefaultDialer.Dial(wsBase+"/api/mesh/relay?sid=sid-blocked&target="+devB.ID, hdrA)
+	if rErr == nil || rResp == nil || rResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for disconnected relay dial, err=%v resp=%v", rErr, rResp)
+	}
+
+	// Speed test must also reject while disconnected
+	res = authedReq(http.MethodPost, "/api/speedtest", `{"source_device_id":"`+devA.ID+`","target_device_id":"`+devB.ID+`"}`)
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 speedtest while disconnected, got %d", res.StatusCode)
+	}
+
+	// 4. Client-originated link_control reconnect over WS restores link
+	if err := wsA.WriteJSON(proto.MeshMsg{Type: "link_control", Action: "reconnect", PeerDeviceID: devB.ID}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, _, disc := srv.store.CheckPairLinkPolicy(u.ID, devA.ID, devB.ID); !disc {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if _, _, disc := srv.store.CheckPairLinkPolicy(u.ID, devA.ID, devB.ID); disc {
+		t.Fatal("expected client WS link_control reconnect to clear disconnect state")
+	}
+
+	// 5. Switching B to connector makes A <-> B role-incompatible and blocks relay & speedtest
+	res = authedReq(http.MethodPatch, "/api/devices/"+devB.ID, `{"role":"connector"}`)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("set B connector got %d", res.StatusCode)
+	}
+	_, rResp2, rErr2 := websocket.DefaultDialer.Dial(wsBase+"/api/mesh/relay?sid=sid-role-block&target="+devB.ID, hdrA)
+	if rErr2 == nil || rResp2 == nil || rResp2.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for role-incompatible relay dial, err=%v resp=%v", rErr2, rResp2)
+	}
+	res = authedReq(http.MethodPost, "/api/speedtest", `{"source_device_id":"`+devA.ID+`","target_device_id":"`+devB.ID+`"}`)
+	res.Body.Close()
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 speedtest for role-incompatible pair, got %d", res.StatusCode)
+	}
+}

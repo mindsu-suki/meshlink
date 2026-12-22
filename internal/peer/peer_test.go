@@ -130,9 +130,20 @@ func startTestMeshRelay(t *testing.T) (*store.Store, *store.User, *httptest.Serv
 	broadcast := func() {
 		r.mu.Lock()
 		devs := st.ListUserDevices(u.ID)
+		devMap := make(map[string]store.Device, len(devs))
 		var infos []proto.PeerInfo
 		for _, d := range devs {
-			pi := proto.PeerInfo{ID: d.ID, Name: d.Name, OS: d.OS, Arch: d.Arch, AutoMap: d.AutoMap}
+			devMap[d.ID] = d
+			pi := proto.PeerInfo{
+				ID:                d.ID,
+				Name:              d.Name,
+				OS:                d.OS,
+				Arch:              d.Arch,
+				Role:              d.Role,
+				AutoMap:           d.AutoMap,
+				DisconnectAll:     d.DisconnectAll,
+				DisconnectedPeers: append([]string(nil), d.DisconnectedPeers...),
+			}
 			if lp, ok := r.peers[d.ID]; ok {
 				pi.Online = true
 				pi.UDPAddr = lp.udp
@@ -147,13 +158,17 @@ func startTestMeshRelay(t *testing.T) (*store.Store, *store.User, *httptest.Serv
 		}
 		r.mu.Unlock()
 		for _, lp := range targets {
+			cur := devMap[lp.dev.ID]
 			lp.send(proto.MeshMsg{
-				Type:         "mesh_state",
-				SelfDeviceID: lp.dev.ID,
-				SelfName:     lp.dev.Name,
-				AutoMap:      lp.dev.AutoMap,
-				AccountKey:   u.AccountKey,
-				Peers:        infos,
+				Type:              "mesh_state",
+				SelfDeviceID:      lp.dev.ID,
+				SelfName:          cur.Name,
+				SelfRole:          cur.Role,
+				AutoMap:           cur.AutoMap,
+				DisconnectAll:     cur.DisconnectAll,
+				DisconnectedPeers: cur.DisconnectedPeers,
+				AccountKey:        u.AccountKey,
+				Peers:             infos,
 			})
 		}
 	}
@@ -204,7 +219,14 @@ func startTestMeshRelay(t *testing.T) (*store.Store, *store.User, *httptest.Serv
 				}
 				r.mu.Unlock()
 				broadcast()
+			case "link_control":
+				if err := st.SetDeviceLinkPolicy(u.ID, dev.ID, msg.Action, msg.PeerDeviceID, msg.All); err == nil {
+					broadcast()
+				}
 			case "punch_req":
+				if ok, roleOK, disc := st.CheckPairLinkPolicy(u.ID, dev.ID, msg.TargetDeviceID); !ok || !roleOK || disc {
+					continue
+				}
 				r.mu.Lock()
 				tgt := r.peers[msg.TargetDeviceID]
 				selfUDP := lp.udp
@@ -242,6 +264,10 @@ func startTestMeshRelay(t *testing.T) (*store.Store, *store.User, *httptest.Serv
 			return
 		}
 		if targetID != "" {
+			if ok, roleOK, disc := st.CheckPairLinkPolicy(u.ID, dev.ID, targetID); !ok || !roleOK || disc {
+				_ = ws.Close()
+				return
+			}
 			ch := make(chan *websocket.Conn, 1)
 			ch <- ws
 			r.mu.Lock()
@@ -902,4 +928,191 @@ func TestPeerLinkRecordPunchAttemptsCopies(t *testing.T) {
 	if len(snap.RTTHistory) != 0 {
 		t.Fatalf("samples from another mode should not be reported: %v", snap.RTTHistory)
 	}
+}
+
+func TestPeerDisconnectReconnectAndRoleIsolation(t *testing.T) {
+	st, u, relayTS := startTestMeshRelay(t)
+	echoA := startTCPEcho(t, "ECHO-A")
+	echoB := startTCPEcho(t, "ECHO-B")
+
+	devA, tokA, accKey, err := st.BindDevice(u.ID, "PC-A", "windows", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devB, tokB, _, err := st.BindDevice(u.ID, "PC-B", "linux", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	devC, tokC, _, err := st.BindDevice(u.ID, "PC-C", "windows", "amd64", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	connRole := proto.RoleConnector
+	tgtRole := proto.RoleTarget
+	if _, err := st.UpdateDevice(u.ID, devA.ID, nil, nil, &connRole); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateDevice(u.ID, devB.ID, nil, nil, &tgtRole); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateDevice(u.ID, devC.ID, nil, nil, &connRole); err != nil {
+		t.Fatal(err)
+	}
+
+	makeApp := func(dev *store.Device, tok string, expose []proto.ExposedService) *peerApp {
+		t.Helper()
+		app, err := newPeerApp(&PeerConfig{
+			Server:      relayTS.URL,
+			DeviceID:    dev.ID,
+			DeviceName:  dev.Name,
+			DeviceToken: tok,
+			AccountKey:  accKey,
+			AutoMap:     true,
+			Expose:      expose,
+		}, peerOptions{disableUDP: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(func() {
+			cancel()
+			app.Close()
+		})
+		go func() { _ = app.Run(ctx) }()
+		return app
+	}
+
+	appA := makeApp(devA, tokA, []proto.ExposedService{{Name: "svc-a", Target: echoA}})
+	appB := makeApp(devB, tokB, []proto.ExposedService{{Name: "svc-b", Target: echoB}})
+	appC := makeApp(devC, tokC, nil)
+
+	waitFor := func(desc string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(8 * time.Second)
+		for time.Now().Before(deadline) {
+			if cond() {
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+
+	// 1. Connector A auto-maps Target B's service and echoes successfully; Target B maps nothing.
+	var addrAtoB string
+	waitFor("A listener for B", func() bool {
+		snap := appA.Snapshot()
+		if snap.Role != proto.RoleConnector {
+			return false
+		}
+		for _, e := range snap.Entries {
+			if e.TargetDeviceID == devB.ID && e.Service == "svc-b" {
+				addrAtoB = e.LocalAddr
+				return true
+			}
+		}
+		return false
+	})
+
+	conn, err := net.DialTimeout("tcp", addrAtoB, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial A->B listener failed: %v", err)
+	}
+	_, _ = conn.Write([]byte("ping1"))
+	buf := make([]byte, 64)
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, err := conn.Read(buf)
+	_ = conn.Close()
+	if err != nil || string(buf[:n]) != "ECHO-B:ping1" {
+		t.Fatalf("unexpected A->B echo: %q err=%v", string(buf[:n]), err)
+	}
+
+	// Target B must not create any local listeners, and cannot open service streams to Connector A.
+	snapB := appB.Snapshot()
+	if snapB.Role != proto.RoleTarget || len(snapB.Entries) != 0 {
+		t.Fatalf("target B should have role=target and 0 entries, got role=%q entries=%+v", snapB.Role, snapB.Entries)
+	}
+	if _, _, err := appB.openStreamToPeer(devA.ID, "svc-a"); err == nil {
+		t.Fatal("target B must be denied from opening service stream to connector A")
+	}
+
+	// Connector A and Connector C must see LinkAllowed=false for each other.
+	waitFor("A and C see each other as role-disallowed", func() bool {
+		aSawC := false
+		for _, p := range appA.Snapshot().Peers {
+			if p.ID == devC.ID && !p.LinkAllowed {
+				aSawC = true
+			}
+		}
+		cSawA := false
+		for _, p := range appC.Snapshot().Peers {
+			if p.ID == devA.ID && !p.LinkAllowed {
+				cSawA = true
+			}
+		}
+		return aSawC && cSawA
+	})
+	if _, _, err := appC.openStreamToPeer(devA.ID, "svc-a"); err == nil {
+		t.Fatal("connector C must be denied from opening stream to connector A")
+	}
+
+	// 2. Disconnect A <-> B from A side: listener & relay must close and stay closed.
+	appA.DisconnectPeer(devB.ID)
+	waitFor("A<->B disconnected on both A and B", func() bool {
+		sA := appA.Snapshot()
+		if len(sA.Entries) != 0 {
+			return false
+		}
+		aDisc, bDisc := false, false
+		for _, p := range sA.Peers {
+			if p.ID == devB.ID && p.Disconnected && p.Mode == "disconnected" {
+				aDisc = true
+			}
+		}
+		for _, p := range appB.Snapshot().Peers {
+			if p.ID == devA.ID && p.Disconnected && p.Mode == "disconnected" {
+				bDisc = true
+			}
+		}
+		return aDisc && bDisc
+	})
+	if _, _, err := appA.openStreamToPeer(devB.ID, "svc-b"); err == nil {
+		t.Fatal("openStreamToPeer should fail while disconnected")
+	}
+
+	// 3. Reconnect A <-> B: listener & traffic restore.
+	appA.ReconnectPeer(devB.ID)
+	waitFor("A<->B listener restored", func() bool {
+		for _, e := range appA.Snapshot().Entries {
+			if e.TargetDeviceID == devB.ID && e.Service == "svc-b" {
+				addrAtoB = e.LocalAddr
+				return true
+			}
+		}
+		return false
+	})
+	conn2, err := net.DialTimeout("tcp", addrAtoB, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial A->B after reconnect failed: %v", err)
+	}
+	_, _ = conn2.Write([]byte("ping2"))
+	_ = conn2.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, err = conn2.Read(buf)
+	_ = conn2.Close()
+	if err != nil || string(buf[:n]) != "ECHO-B:ping2" {
+		t.Fatalf("unexpected A->B echo after reconnect: %q err=%v", string(buf[:n]), err)
+	}
+
+	// 4. DisconnectAll on A closes B, ReconnectAll restores it.
+	appA.DisconnectAll()
+	waitFor("A DisconnectAll active", func() bool {
+		s := appA.Snapshot()
+		return s.DisconnectAll && len(s.Entries) == 0
+	})
+	appA.ReconnectAll()
+	waitFor("A ReconnectAll restored", func() bool {
+		s := appA.Snapshot()
+		return !s.DisconnectAll && len(s.Entries) == 1
+	})
 }

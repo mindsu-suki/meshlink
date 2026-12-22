@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mindsu-suki/meshlink/internal/proto"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -52,16 +53,19 @@ type Session struct {
 }
 
 type Device struct {
-	ID         string    `json:"id"`
-	UserID     string    `json:"user_id"`
-	Name       string    `json:"name"`
-	OS         string    `json:"os"`
-	Arch       string    `json:"arch"`
-	TokenHash  string    `json:"token_hash"`
-	AutoMap    bool      `json:"auto_map"`
-	CreatedAt  time.Time `json:"created_at"`
-	LastSeenAt time.Time `json:"last_seen_at"`
-	LastIP     string    `json:"last_ip"`
+	ID                string    `json:"id"`
+	UserID            string    `json:"user_id"`
+	Name              string    `json:"name"`
+	OS                string    `json:"os"`
+	Arch              string    `json:"arch"`
+	Role              string    `json:"role,omitempty"`
+	TokenHash         string    `json:"token_hash"`
+	AutoMap           bool      `json:"auto_map"`
+	DisconnectAll     bool      `json:"disconnect_all,omitempty"`
+	DisconnectedPeers []string  `json:"disconnected_peers,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	LastSeenAt        time.Time `json:"last_seen_at"`
+	LastIP            string    `json:"last_ip"`
 }
 
 type ForwardRule struct {
@@ -157,8 +161,12 @@ func Open(path string) (*Store, error) {
 				}
 			}
 			for _, d := range ps.Devices {
+				d.Role = proto.NormalizeDeviceRole(d.Role)
 				s.devices[d.ID] = d
 				s.devByTok[d.TokenHash] = d
+			}
+			for _, d := range s.devices {
+				d.DisconnectedPeers = s.sanitizeDisconnectedPeersLocked(d.UserID, d.ID, d.DisconnectedPeers)
 			}
 			for _, r := range ps.Rules {
 				s.rules[r.ID] = r
@@ -558,6 +566,7 @@ func (s *Store) BindDevice(userID, name, osName, arch, ip string) (*Device, stri
 		Name:       sanitizeDeviceName(name),
 		OS:         strings.TrimSpace(osName),
 		Arch:       strings.TrimSpace(arch),
+		Role:       proto.RoleBoth,
 		TokenHash:  tokHash,
 		AutoMap:    true,
 		CreatedAt:  now,
@@ -569,7 +578,7 @@ func (s *Store) BindDevice(userID, name, osName, arch, ip string) (*Device, stri
 	if err := s.saveLocked(); err != nil {
 		return nil, "", "", err
 	}
-	cp := *d
+	cp := cloneDevice(d)
 	return &cp, rawToken, u.AccountKey, nil
 }
 
@@ -588,7 +597,7 @@ func (s *Store) AuthenticateDevice(rawToken string) (*Device, *User, bool) {
 	if !ok {
 		return nil, nil, false
 	}
-	dcp := *d
+	dcp := cloneDevice(d)
 	ucp := *u
 	return &dcp, &ucp, true
 }
@@ -619,25 +628,134 @@ func (s *Store) TouchDevice(deviceID, osName, arch, ip string) {
 	}
 }
 
+func cloneDevice(d *Device) Device {
+	cp := *d
+	cp.Role = proto.NormalizeDeviceRole(cp.Role)
+	if len(d.DisconnectedPeers) > 0 {
+		cp.DisconnectedPeers = append([]string(nil), d.DisconnectedPeers...)
+	} else {
+		cp.DisconnectedPeers = nil
+	}
+	return cp
+}
+
+func containsString(list []string, target string) bool {
+	for _, item := range list {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+func removeString(list []string, target string) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		if item != target {
+			out = append(out, item)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (s *Store) sanitizeDisconnectedPeersLocked(userID, selfID string, peers []string) []string {
+	if len(peers) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(peers))
+	out := make([]string, 0, len(peers))
+	for _, pid := range peers {
+		if pid == "" || pid == selfID {
+			continue
+		}
+		if _, dup := seen[pid]; dup {
+			continue
+		}
+		other, ok := s.devices[pid]
+		if !ok || other.UserID != userID {
+			continue
+		}
+		seen[pid] = struct{}{}
+		out = append(out, pid)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *Store) otherUserDeviceIDsLocked(userID, excludeA, excludeB string) []string {
+	var out []string
+	for id, d := range s.devices {
+		if d.UserID == userID && id != excludeA && id != excludeB {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *Store) GetDevice(userID, deviceID string) (*Device, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.devices[deviceID]
+	if !ok || d.UserID != userID {
+		return nil, false
+	}
+	cp := cloneDevice(d)
+	return &cp, true
+}
+
+func (s *Store) CheckPairLinkPolicy(userID, devA, devB string) (exists bool, roleOK bool, disconnected bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	a, ok1 := s.devices[devA]
+	b, ok2 := s.devices[devB]
+	if !ok1 || !ok2 || a.UserID != userID || b.UserID != userID {
+		return false, false, false
+	}
+	roleOK = proto.CanDevicesLink(a.Role, b.Role)
+	disconnected = a.DisconnectAll || b.DisconnectAll ||
+		containsString(a.DisconnectedPeers, devB) || containsString(b.DisconnectedPeers, devA)
+	return true, roleOK, disconnected
+}
+
 func (s *Store) ListUserDevices(userID string) []Device {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]Device, 0, MaxDevicesPerUser)
 	for _, d := range s.devices {
 		if d.UserID == userID {
-			out = append(out, *d)
+			out = append(out, cloneDevice(d))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out
 }
 
-func (s *Store) UpdateDevice(userID, deviceID string, name *string, autoMap *bool) (*Device, error) {
+func (s *Store) UpdateDevice(userID, deviceID string, name *string, autoMap *bool, role *string) (*Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d, ok := s.devices[deviceID]
 	if !ok || d.UserID != userID {
 		return nil, ErrNotFound
+	}
+	if role != nil {
+		r := strings.TrimSpace(*role)
+		if !proto.ValidDeviceRole(r) {
+			return nil, fmt.Errorf("%w: 无效的设备角色 %q", ErrInvalidInput, r)
+		}
+		d.Role = r
 	}
 	if name != nil {
 		d.Name = sanitizeDeviceName(*name)
@@ -648,8 +766,85 @@ func (s *Store) UpdateDevice(userID, deviceID string, name *string, autoMap *boo
 	if err := s.saveLocked(); err != nil {
 		return nil, err
 	}
-	cp := *d
+	cp := cloneDevice(d)
 	return &cp, nil
+}
+
+func (s *Store) SetDeviceLinkPolicy(userID, deviceID, action, peerID string, all bool) error {
+	action = strings.TrimSpace(strings.ToLower(action))
+	if action != "disconnect" && action != "reconnect" {
+		return fmt.Errorf("%w: 无效的连接操作 %q", ErrInvalidInput, action)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dev, ok := s.devices[deviceID]
+	if !ok || dev.UserID != userID {
+		return ErrNotFound
+	}
+	if all {
+		if action == "disconnect" {
+			dev.DisconnectAll = true
+			dev.DisconnectedPeers = nil
+		} else {
+			dev.DisconnectAll = false
+			dev.DisconnectedPeers = nil
+			for _, other := range s.devices {
+				if other.UserID == userID && other.ID != deviceID {
+					other.DisconnectedPeers = removeString(other.DisconnectedPeers, deviceID)
+				}
+			}
+		}
+		return s.saveLocked()
+	}
+
+	if peerID == "" || peerID == deviceID {
+		return fmt.Errorf("%w: 请指定有效的对端设备", ErrInvalidInput)
+	}
+	peer, ok := s.devices[peerID]
+	if !ok || peer.UserID != userID {
+		return ErrNotFound
+	}
+	if action == "disconnect" {
+		if !dev.DisconnectAll && !containsString(dev.DisconnectedPeers, peerID) {
+			dev.DisconnectedPeers = s.sanitizeDisconnectedPeersLocked(userID, deviceID, append(dev.DisconnectedPeers, peerID))
+		}
+	} else {
+		if dev.DisconnectAll {
+			dev.DisconnectAll = false
+			dev.DisconnectedPeers = s.otherUserDeviceIDsLocked(userID, deviceID, peerID)
+		} else {
+			dev.DisconnectedPeers = removeString(dev.DisconnectedPeers, peerID)
+		}
+		if peer.DisconnectAll {
+			peer.DisconnectAll = false
+			peer.DisconnectedPeers = s.otherUserDeviceIDsLocked(userID, peerID, deviceID)
+		} else {
+			peer.DisconnectedPeers = removeString(peer.DisconnectedPeers, deviceID)
+		}
+	}
+	return s.saveLocked()
+}
+
+func (s *Store) SetAccountLinkPolicy(userID, action string) error {
+	action = strings.TrimSpace(strings.ToLower(action))
+	if action != "disconnect" && action != "reconnect" {
+		return fmt.Errorf("%w: 无效的连接操作 %q", ErrInvalidInput, action)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.devices {
+		if d.UserID != userID {
+			continue
+		}
+		if action == "disconnect" {
+			d.DisconnectAll = true
+			d.DisconnectedPeers = nil
+		} else {
+			d.DisconnectAll = false
+			d.DisconnectedPeers = nil
+		}
+	}
+	return s.saveLocked()
 }
 
 func (s *Store) DeleteDevice(userID, deviceID string) error {
@@ -661,6 +856,11 @@ func (s *Store) DeleteDevice(userID, deviceID string) error {
 	}
 	delete(s.devByTok, d.TokenHash)
 	delete(s.devices, deviceID)
+	for _, other := range s.devices {
+		if other.UserID == userID {
+			other.DisconnectedPeers = removeString(other.DisconnectedPeers, deviceID)
+		}
+	}
 	for id, r := range s.rules {
 		if r.UserID == userID && (r.SourceDeviceID == deviceID || r.TargetDeviceID == deviceID) {
 			delete(s.rules, id)
@@ -714,7 +914,18 @@ func (s *Store) LookupPendingByUserCode(userCode string) (*PendingDeviceAuth, er
 }
 
 func (s *Store) ApproveDeviceAuthCode(userID, userCode, customName string) (*Device, error) {
+	return s.ApproveDeviceAuthCodeWithRole(userID, userCode, customName, proto.RoleBoth)
+}
+
+func (s *Store) ApproveDeviceAuthCodeWithRole(userID, userCode, customName, role string) (*Device, error) {
 	uc := strings.ToUpper(strings.TrimSpace(userCode))
+	role = strings.TrimSpace(role)
+	if role == "" {
+		role = proto.RoleBoth
+	}
+	if !proto.ValidDeviceRole(role) {
+		return nil, fmt.Errorf("%w: 无效的设备角色 %q", ErrInvalidInput, role)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p, ok := s.pendingByUserCode[uc]
@@ -741,6 +952,7 @@ func (s *Store) ApproveDeviceAuthCode(userID, userCode, customName string) (*Dev
 		Name:       devName,
 		OS:         p.OS,
 		Arch:       p.Arch,
+		Role:       role,
 		TokenHash:  tokHash,
 		AutoMap:    true,
 		CreatedAt:  now,
@@ -759,7 +971,7 @@ func (s *Store) ApproveDeviceAuthCode(userID, userCode, customName string) (*Dev
 	p.Username = u.Username
 	p.DeviceName = d.Name
 	delete(s.pendingByUserCode, uc)
-	cp := *d
+	cp := cloneDevice(d)
 	return &cp, nil
 }
 
@@ -854,6 +1066,12 @@ func (s *Store) CreateRule(userID, sourceDeviceID, localAddr, targetDeviceID, se
 	dst, ok2 := s.devices[targetDeviceID]
 	if !ok1 || !ok2 || src.UserID != userID || dst.UserID != userID {
 		return nil, ErrNotFound
+	}
+	if !proto.RoleCanConnect(src.Role) {
+		return nil, fmt.Errorf("%w: 设备「%s」当前为被连接端，不能作为转发发起端", ErrInvalidInput, src.Name)
+	}
+	if !proto.RoleCanBeConnected(dst.Role) {
+		return nil, fmt.Errorf("%w: 设备「%s」当前为连接端，不能作为转发目标设备", ErrInvalidInput, dst.Name)
 	}
 	for _, r := range s.rules {
 		if r.UserID == userID && r.SourceDeviceID == sourceDeviceID && r.LocalAddr == normAddr {

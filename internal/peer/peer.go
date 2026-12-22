@@ -468,18 +468,21 @@ type peerApp struct {
 	ctrlMu sync.Mutex
 	ctrlWS *websocket.Conn
 
-	meshMu          sync.RWMutex
-	selfName        string
-	autoMap         bool
-	accountKey      string
-	stunDone        bool
-	localUDP        string
-	localUDP6       string
-	localCandidates []proto.Candidate
-	natType         string
-	peers           map[string]*peerLink
-	certToPeer      map[string]string
-	rules           []proto.ForwardRuleDTO
+	meshMu            sync.RWMutex
+	selfName          string
+	selfRole          string
+	autoMap           bool
+	disconnectAll     bool
+	disconnectedPeers map[string]bool
+	accountKey        string
+	stunDone          bool
+	localUDP          string
+	localUDP6         string
+	localCandidates   []proto.Candidate
+	natType           string
+	peers             map[string]*peerLink
+	certToPeer        map[string]string
+	rules             []proto.ForwardRuleDTO
 
 	listenMu      sync.Mutex
 	listeners     map[string]*activeListenerHandle // localAddr -> handle
@@ -525,11 +528,13 @@ func newPeerApp(cfg *PeerConfig, opts peerOptions) (*peerApp, error) {
 		opts:          opts,
 		wsBaseURL:     wsBase,
 		exposedMap:    expMap,
-		cert:          cert,
-		certHex:       certHex,
-		selfName:      cfg.DeviceName,
-		autoMap:       cfg.AutoMap,
-		accountKey:    cfg.AccountKey,
+		cert:              cert,
+		certHex:           certHex,
+		selfName:          cfg.DeviceName,
+		selfRole:          proto.RoleBoth,
+		autoMap:           cfg.AutoMap,
+		disconnectedPeers: make(map[string]bool),
+		accountKey:        cfg.AccountKey,
 		peers:         make(map[string]*peerLink),
 		certToPeer:    make(map[string]string),
 		listeners:     make(map[string]*activeListenerHandle),
@@ -754,6 +759,40 @@ func (a *peerApp) maybeRebindUDP(ctx context.Context, peerID string, failCount i
 	}
 }
 
+func (a *peerApp) peerPolicyLocked(pl *peerLink) (roleAllowed bool, disconnectedBySelf bool, disconnectedByPeer bool) {
+	if pl == nil {
+		return false, false, false
+	}
+	pl.mu.Lock()
+	peerRole := proto.NormalizeDeviceRole(pl.info.Role)
+	peerDiscAll := pl.info.DisconnectAll
+	peerDiscList := pl.info.DisconnectedPeers
+	peerID := pl.info.ID
+	pl.mu.Unlock()
+
+	selfRole := proto.NormalizeDeviceRole(a.selfRole)
+	roleAllowed = proto.CanDevicesLink(selfRole, peerRole)
+	disconnectedBySelf = a.disconnectAll || a.disconnectedPeers[peerID]
+	disconnectedByPeer = peerDiscAll
+	if !disconnectedByPeer {
+		for _, id := range peerDiscList {
+			if id == a.cfg.DeviceID {
+				disconnectedByPeer = true
+				break
+			}
+		}
+	}
+	return roleAllowed, disconnectedBySelf, disconnectedByPeer
+}
+
+func (a *peerApp) canLinkPeer(peerID string) bool {
+	a.meshMu.RLock()
+	pl := a.peers[peerID]
+	roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+	a.meshMu.RUnlock()
+	return pl != nil && roleOK && !discSelf && !discPeer
+}
+
 func (a *peerApp) adoptQUIC(u *udpStack, peerID, peerCert string, qc quic.Connection, rttMs int) *peerLink {
 	a.rebindMu.Lock()
 	defer a.rebindMu.Unlock()
@@ -764,6 +803,10 @@ func (a *peerApp) adoptQUIC(u *udpStack, peerID, peerCert string, qc quic.Connec
 	defer a.meshMu.RUnlock()
 	pl := a.peers[peerID]
 	if pl == nil || !pl.info.Online || pl.info.CertSHA256 != peerCert {
+		return nil
+	}
+	roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+	if !roleOK || discSelf || discPeer {
 		return nil
 	}
 	pl.setQUIC(qc, rttMs, qc.RemoteAddr().String(), u)
@@ -919,6 +962,10 @@ func (a *peerApp) acceptQUIC(ctx context.Context, u *udpStack) {
 			_ = conn.CloseWithError(0, "unknown peer")
 			continue
 		}
+		if !a.canLinkPeer(peerID) {
+			_ = conn.CloseWithError(0, "link disabled")
+			continue
+		}
 		if cs.NegotiatedProtocol == punchSelectALPN {
 			go a.acceptSelectedQUIC(ctx, u, peerID, peerCert, conn)
 			continue
@@ -1012,7 +1059,7 @@ func (a *peerApp) serveQUICStreams(ctx context.Context, peerID string, conn quic
 				}
 				if pl.clearQUIC(conn, "closed") {
 					log.Printf("[p2p] 与 %s (%s) P2P 直连断开: %v", peerName, conn.RemoteAddr(), err)
-					if peerOnline && ctx.Err() == nil && !a.isClosed() {
+					if peerOnline && ctx.Err() == nil && !a.isClosed() && a.canLinkPeer(peerID) {
 						go a.requestPunch(peerID, false)
 					}
 				}
@@ -1048,6 +1095,11 @@ func (a *peerApp) handleIncomingStream(rwc io.ReadWriteCloser, peerID, mode stri
 		_ = rwc.Close()
 		return
 	}
+	if !a.canLinkPeer(peerID) {
+		log.Printf("[%s] 拒绝来自已关闭或不可互联设备 %s 的流请求: %s", mode, peerID, svcOrTarget)
+		_ = rwc.Close()
+		return
+	}
 	if svcOrTarget == proto.ServiceBuiltinPing {
 		proto.ServePingStream(rwc)
 		return
@@ -1055,6 +1107,20 @@ func (a *peerApp) handleIncomingStream(rwc io.ReadWriteCloser, peerID, mode stri
 	if svcOrTarget == proto.ServiceBuiltinSpeed {
 		log.Printf("[%s] 接受来自 %s 的实时链路测速请求", mode, peerID)
 		proto.ServeSpeedStream(rwc)
+		return
+	}
+	a.meshMu.RLock()
+	selfRole := proto.NormalizeDeviceRole(a.selfRole)
+	var peerRole string
+	if pl := a.peers[peerID]; pl != nil {
+		pl.mu.Lock()
+		peerRole = proto.NormalizeDeviceRole(pl.info.Role)
+		pl.mu.Unlock()
+	}
+	a.meshMu.RUnlock()
+	if !proto.CanDeviceAccess(peerRole, selfRole) {
+		log.Printf("[%s] 拒绝角色受限的入站服务请求: %s (self=%s peer=%s/%s)", mode, svcOrTarget, selfRole, peerID, peerRole)
+		_ = rwc.Close()
 		return
 	}
 	localTarget, ok := a.exposedMap[svcOrTarget]
@@ -1112,10 +1178,24 @@ func (a *peerApp) sendStatusReport() {
 	links := make([]proto.LinkStatus, 0, len(a.peers))
 	modeByPeer := make(map[string]string, len(a.peers))
 	for id, pl := range a.peers {
-		if !pl.info.Online {
+		pl.mu.Lock()
+		online := pl.info.Online
+		pl.mu.Unlock()
+		if !online {
+			continue
+		}
+		roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+		if !roleOK {
 			continue
 		}
 		st := pl.statusSnapshot()
+		if discSelf || discPeer {
+			st.Mode = "disconnected"
+			st.RTTMs = 0
+			st.RemoteUDP = ""
+			st.ConnectedSince = 0
+			st.RTTHistory = nil
+		}
 		links = append(links, st)
 		modeByPeer[id] = st.Mode
 	}
@@ -1631,8 +1711,9 @@ func (a *peerApp) probeQUICOnce(ctx context.Context, qc quic.Connection, timeout
 func (a *peerApp) requestPunch(peerID string, force bool) bool {
 	a.meshMu.RLock()
 	pl := a.peers[peerID]
+	roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
 	a.meshMu.RUnlock()
-	if pl == nil {
+	if pl == nil || !roleOK || discSelf || discPeer {
 		return false
 	}
 	pl.mu.Lock()
@@ -1674,7 +1755,8 @@ func (a *peerApp) probeActiveLinksRTT(ctx context.Context) {
 	a.meshMu.RLock()
 	var peers []*peerLink
 	for id, pl := range a.peers {
-		if a.cfg.DeviceID < id {
+		roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+		if a.cfg.DeviceID < id && roleOK && !discSelf && !discPeer {
 			peers = append(peers, pl)
 		}
 	}
@@ -1815,10 +1897,25 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 	var toWarmRelay []string
 
 	a.meshMu.Lock()
+	prevAllowed := make(map[string]bool, len(a.peers))
+	for id, pl := range a.peers {
+		roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+		prevAllowed[id] = roleOK && !discSelf && !discPeer
+	}
+
 	if msg.SelfName != "" {
 		a.selfName = msg.SelfName
 	}
+	a.selfRole = proto.NormalizeDeviceRole(msg.SelfRole)
 	a.autoMap = msg.AutoMap
+	a.disconnectAll = msg.DisconnectAll
+	newDisc := make(map[string]bool, len(msg.DisconnectedPeers))
+	for _, pid := range msg.DisconnectedPeers {
+		if pid != "" && pid != a.cfg.DeviceID {
+			newDisc[pid] = true
+		}
+	}
+	a.disconnectedPeers = newDisc
 	if msg.AccountKey != "" {
 		a.accountKey = msg.AccountKey
 		if u := a.getUDP(); u != nil {
@@ -1837,6 +1934,7 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 		if p.ID == a.cfg.DeviceID {
 			continue
 		}
+		p.Role = proto.NormalizeDeviceRole(p.Role)
 		seenPeers[p.ID] = true
 		if p.Online && p.CertSHA256 != "" {
 			newCertMap[p.CertSHA256] = p.ID
@@ -1886,6 +1984,25 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 			}
 		}
 
+		roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+		linkAllowed := roleOK && !discSelf && !discPeer
+		if !linkAllowed {
+			reason := "role policy"
+			if discSelf || discPeer {
+				reason = "disconnected by policy"
+			}
+			closedQ := pl.clearQUIC(nil, reason)
+			hadRelay := pl.getRelay() != nil
+			pl.clearRelay(nil)
+			if closedQ || hadRelay {
+				log.Printf("[mesh] 已按策略断开与 %s 的连接 (%s)", p.Name, reason)
+			}
+			continue
+		}
+		if exists && !prevAllowed[p.ID] {
+			pl.resetBackoff()
+		}
+
 		if p.Online && a.cfg.DeviceID < p.ID {
 			v4Candidate := (a.localUDP != "" || candidatesHaveNetwork(a.localCandidates, "udp4")) && peerHasCandidate(p, "udp4")
 			v6Candidate := (a.localUDP6 != "" || candidatesHaveNetwork(a.localCandidates, "udp6")) && peerHasCandidate(p, "udp6")
@@ -1925,10 +2042,115 @@ func (a *peerApp) handleMeshState(ctx context.Context, msg proto.MeshMsg) {
 	a.triggerStatusReport()
 }
 
+func (a *peerApp) applyLocalLinkControl(action, peerID string, all bool) {
+	if a.isClosed() {
+		return
+	}
+	if action != "disconnect" && action != "reconnect" {
+		return
+	}
+	var toClose []*peerLink
+	var toReconnect []string
+
+	a.meshMu.Lock()
+	if all {
+		if action == "disconnect" {
+			a.disconnectAll = true
+			a.disconnectedPeers = make(map[string]bool)
+			for _, pl := range a.peers {
+				toClose = append(toClose, pl)
+			}
+		} else {
+			a.disconnectAll = false
+			a.disconnectedPeers = make(map[string]bool)
+			for id, pl := range a.peers {
+				pl.mu.Lock()
+				var filtered []string
+				for _, pid := range pl.info.DisconnectedPeers {
+					if pid != a.cfg.DeviceID {
+						filtered = append(filtered, pid)
+					}
+				}
+				pl.info.DisconnectedPeers = filtered
+				online := pl.info.Online
+				pl.mu.Unlock()
+				pl.resetBackoff()
+				roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+				if online && roleOK && !discSelf && !discPeer {
+					toReconnect = append(toReconnect, id)
+				}
+			}
+		}
+	} else if peerID != "" {
+		if action == "disconnect" {
+			if !a.disconnectAll {
+				a.disconnectedPeers[peerID] = true
+			}
+			if pl := a.peers[peerID]; pl != nil {
+				toClose = append(toClose, pl)
+			}
+		} else {
+			if a.disconnectAll {
+				a.disconnectAll = false
+				a.disconnectedPeers = make(map[string]bool)
+				for id := range a.peers {
+					if id != peerID {
+						a.disconnectedPeers[id] = true
+					}
+				}
+			} else {
+				delete(a.disconnectedPeers, peerID)
+			}
+			if pl := a.peers[peerID]; pl != nil {
+				pl.mu.Lock()
+				pl.info.DisconnectAll = false
+				var filtered []string
+				for _, pid := range pl.info.DisconnectedPeers {
+					if pid != a.cfg.DeviceID {
+						filtered = append(filtered, pid)
+					}
+				}
+				pl.info.DisconnectedPeers = filtered
+				online := pl.info.Online
+				pl.mu.Unlock()
+				pl.resetBackoff()
+				roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+				if online && roleOK && !discSelf && !discPeer {
+					toReconnect = append(toReconnect, peerID)
+				}
+			}
+		}
+	}
+	a.meshMu.Unlock()
+
+	log.Printf("[link] 本地执行连接控制: action=%s all=%v peer=%s", action, all, peerID)
+	for _, pl := range toClose {
+		pl.clearQUIC(nil, "disconnected by user")
+		pl.clearRelay(nil)
+	}
+	a.reconcileListeners()
+	a.triggerStatusReport()
+
+	_ = a.sendControl(proto.MeshMsg{
+		Type:         "link_control",
+		Action:       action,
+		PeerDeviceID: peerID,
+		All:          all,
+	})
+
+	for _, id := range toReconnect {
+		go a.requestPunch(id, true)
+	}
+}
+
 func (a *peerApp) triggerInitialPunches() {
 	a.meshMu.RLock()
 	var targets []string
 	for id, pl := range a.peers {
+		roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+		if !roleOK || discSelf || discPeer {
+			continue
+		}
 		pl.mu.Lock()
 		ok := pl.info.Online && pl.info.CertSHA256 != "" && !pl.punching &&
 			(((a.localUDP != "" || candidatesHaveNetwork(a.localCandidates, "udp4")) && peerHasCandidate(pl.info, "udp4")) ||
@@ -1952,6 +2174,10 @@ func (a *peerApp) handleRepunchRequest() {
 	a.meshMu.RLock()
 	var targets []string
 	for id, pl := range a.peers {
+		roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+		if !roleOK || discSelf || discPeer {
+			continue
+		}
 		pl.mu.Lock()
 		ready := pl.info.Online && !pl.punching
 		pl.mu.Unlock()
@@ -1973,6 +2199,10 @@ func (a *peerApp) maintainLinks(ctx context.Context) {
 	var toRelay []string
 	for id, pl := range a.peers {
 		if a.cfg.DeviceID >= id {
+			continue
+		}
+		roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+		if !roleOK || discSelf || discPeer {
 			continue
 		}
 		pl.mu.Lock()
@@ -2138,6 +2368,9 @@ func candidateAddrSet(candidates []punchCandidate, addr *net.UDPAddr) bool {
 
 func (a *peerApp) handlePunchGo(ctx context.Context, msg proto.MeshMsg) {
 	if a.opts.disableUDP || msg.PeerDeviceID == "" || msg.Nonce == "" {
+		return
+	}
+	if !a.canLinkPeer(msg.PeerDeviceID) {
 		return
 	}
 	candidates := a.punchCandidates(msg)
@@ -2612,12 +2845,19 @@ func waitForTunnelReady(ws *websocket.Conn, timeout time.Duration) error {
 func (a *peerApp) ensureRelay(ctx context.Context, peerID string) (*yamux.Session, error) {
 	a.meshMu.RLock()
 	pl := a.peers[peerID]
+	roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
 	if pl == nil {
 		a.meshMu.RUnlock()
 		return nil, fmt.Errorf("目标设备 %s 不存在", peerID)
 	}
 	peerName := pl.info.Name
 	a.meshMu.RUnlock()
+	if discSelf || discPeer {
+		return nil, fmt.Errorf("与 %s 的连接已关闭", peerName)
+	}
+	if !roleOK {
+		return nil, fmt.Errorf("与 %s 的角色配置不允许互联", peerName)
+	}
 	if sess := pl.getRelay(); sess != nil {
 		return sess, nil
 	}
@@ -2660,6 +2900,9 @@ func (a *peerApp) handleRelayAccept(ctx context.Context, msg proto.MeshMsg) {
 	if msg.FromDeviceID == "" || msg.SessionID == "" {
 		return
 	}
+	if !a.canLinkPeer(msg.FromDeviceID) {
+		return
+	}
 	a.meshMu.RLock()
 	pl := a.peers[msg.FromDeviceID]
 	if pl == nil {
@@ -2699,11 +2942,28 @@ func (a *peerApp) handleRelayAccept(ctx context.Context, msg proto.MeshMsg) {
 func (a *peerApp) openStreamToPeer(peerID, serviceName string) (io.ReadWriteCloser, string, error) {
 	a.meshMu.RLock()
 	pl := a.peers[peerID]
+	selfRole := proto.NormalizeDeviceRole(a.selfRole)
+	roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
+	var peerRole string
+	if pl != nil {
+		pl.mu.Lock()
+		peerRole = proto.NormalizeDeviceRole(pl.info.Role)
+		pl.mu.Unlock()
+	}
 	localV4Ready := a.stunDone && (a.localUDP != "" || candidatesHaveNetwork(a.localCandidates, "udp4"))
 	localV6Ready := a.stunDone && (a.localUDP6 != "" || candidatesHaveNetwork(a.localCandidates, "udp6"))
 	a.meshMu.RUnlock()
 	if pl == nil {
 		return nil, "", fmt.Errorf("目标设备不存在或未在线")
+	}
+	if discSelf || discPeer {
+		return nil, "", fmt.Errorf("与目标设备的连接已手动关闭")
+	}
+	if !roleOK {
+		return nil, "", fmt.Errorf("两端设备角色不允许互联")
+	}
+	if serviceName != proto.ServiceBuiltinPing && serviceName != proto.ServiceBuiltinSpeed && !proto.CanDeviceAccess(selfRole, peerRole) {
+		return nil, "", fmt.Errorf("当前设备角色不允许访问目标设备的服务")
 	}
 
 	if qc := pl.getQUIC(); qc != nil {
@@ -2792,15 +3052,20 @@ func (a *peerApp) reconcileListeners() {
 
 	a.meshMu.RLock()
 	autoMap := a.autoMap
+	selfRole := proto.NormalizeDeviceRole(a.selfRole)
 	rules := append([]proto.ForwardRuleDTO(nil), a.rules...)
 	peersCopy := make([]proto.PeerInfo, 0, len(a.peers))
 	peerByID := make(map[string]proto.PeerInfo, len(a.peers))
+	accessiblePeers := make(map[string]bool, len(a.peers))
 	for _, pl := range a.peers {
+		roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
 		pl.mu.Lock()
 		pi := pl.info
 		pl.mu.Unlock()
+		pi.Role = proto.NormalizeDeviceRole(pi.Role)
 		peersCopy = append(peersCopy, pi)
 		peerByID[pi.ID] = pi
+		accessiblePeers[pi.ID] = roleOK && !discSelf && !discPeer && proto.CanDeviceAccess(selfRole, pi.Role)
 	}
 	a.meshMu.RUnlock()
 
@@ -2809,49 +3074,51 @@ func (a *peerApp) reconcileListeners() {
 	desired := make(map[string]desiredForward)
 	covered := make(map[string]bool) // "peerID/service"
 
-	// 1. Explicit Web UI rules for this device
-	for _, r := range rules {
-		if !r.Enabled || r.SourceDeviceID != a.cfg.DeviceID {
-			continue
-		}
-		tgt, ok := peerByID[r.TargetDeviceID]
-		if !ok {
-			continue
-		}
-		desired[r.LocalAddr] = desiredForward{
-			LocalAddr:        r.LocalAddr,
-			TargetDeviceID:   r.TargetDeviceID,
-			TargetDeviceName: tgt.Name,
-			ServiceName:      r.ServiceName,
-			Auto:             false,
-			RuleID:           r.ID,
-		}
-		covered[r.TargetDeviceID+"/"+r.ServiceName] = true
-	}
-
-	// 2. Local config explicit maps
-	for _, m := range a.cfg.Maps {
-		if _, exists := desired[m.LocalAddr]; exists {
-			continue
-		}
-		var matched *proto.PeerInfo
-		for i := range peersCopy {
-			if peersCopy[i].ID == m.TargetPeer || strings.EqualFold(peersCopy[i].Name, m.TargetPeer) {
-				matched = &peersCopy[i]
-				break
+	if proto.RoleCanConnect(selfRole) {
+		// 1. Explicit Web UI rules for this device
+		for _, r := range rules {
+			if !r.Enabled || r.SourceDeviceID != a.cfg.DeviceID {
+				continue
 			}
+			tgt, ok := peerByID[r.TargetDeviceID]
+			if !ok || !accessiblePeers[r.TargetDeviceID] {
+				continue
+			}
+			desired[r.LocalAddr] = desiredForward{
+				LocalAddr:        r.LocalAddr,
+				TargetDeviceID:   r.TargetDeviceID,
+				TargetDeviceName: tgt.Name,
+				ServiceName:      r.ServiceName,
+				Auto:             false,
+				RuleID:           r.ID,
+			}
+			covered[r.TargetDeviceID+"/"+r.ServiceName] = true
 		}
-		if matched == nil {
-			continue
+
+		// 2. Local config explicit maps
+		for _, m := range a.cfg.Maps {
+			if _, exists := desired[m.LocalAddr]; exists {
+				continue
+			}
+			var matched *proto.PeerInfo
+			for i := range peersCopy {
+				if peersCopy[i].ID == m.TargetPeer || strings.EqualFold(peersCopy[i].Name, m.TargetPeer) {
+					matched = &peersCopy[i]
+					break
+				}
+			}
+			if matched == nil || !accessiblePeers[matched.ID] {
+				continue
+			}
+			desired[m.LocalAddr] = desiredForward{
+				LocalAddr:        m.LocalAddr,
+				TargetDeviceID:   matched.ID,
+				TargetDeviceName: matched.Name,
+				ServiceName:      m.Service,
+				Auto:             false,
+			}
+			covered[matched.ID+"/"+m.Service] = true
 		}
-		desired[m.LocalAddr] = desiredForward{
-			LocalAddr:        m.LocalAddr,
-			TargetDeviceID:   matched.ID,
-			TargetDeviceName: matched.Name,
-			ServiceName:      m.Service,
-			Auto:             false,
-		}
-		covered[matched.ID+"/"+m.Service] = true
 	}
 
 	// 3. Auto-map online remote peers' exposed services
@@ -2860,9 +3127,9 @@ func (a *peerApp) reconcileListeners() {
 	autoPortChanged := false
 	newAutoSpecs := make(map[string]desiredForward)
 
-	if autoMap {
+	if autoMap && proto.RoleCanConnect(selfRole) {
 		for _, p := range peersCopy {
-			if !p.Online || len(p.Exposed) == 0 {
+			if !p.Online || len(p.Exposed) == 0 || !accessiblePeers[p.ID] {
 				continue
 			}
 			svcs := append([]proto.ExposedService(nil), p.Exposed...)

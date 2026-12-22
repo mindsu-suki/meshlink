@@ -28,7 +28,44 @@ const (
 	ALPNProtocol = "p2p-bridge-v1"
 	PunchMagic   = "P2PP"
 	TunnelReady  = "ready"
+
+	RoleBoth      = "both"
+	RoleConnector = "connector"
+	RoleTarget    = "target"
 )
+
+func NormalizeDeviceRole(role string) string {
+	switch role {
+	case RoleConnector:
+		return RoleConnector
+	case RoleTarget:
+		return RoleTarget
+	default:
+		return RoleBoth
+	}
+}
+
+func ValidDeviceRole(role string) bool {
+	return role == RoleBoth || role == RoleConnector || role == RoleTarget
+}
+
+func RoleCanConnect(role string) bool {
+	r := NormalizeDeviceRole(role)
+	return r == RoleBoth || r == RoleConnector
+}
+
+func RoleCanBeConnected(role string) bool {
+	r := NormalizeDeviceRole(role)
+	return r == RoleBoth || r == RoleTarget
+}
+
+func CanDeviceAccess(sourceRole, targetRole string) bool {
+	return RoleCanConnect(sourceRole) && RoleCanBeConnected(targetRole)
+}
+
+func CanDevicesLink(roleA, roleB string) bool {
+	return CanDeviceAccess(roleA, roleB) || CanDeviceAccess(roleB, roleA)
+}
 
 var DomesticSTUNServers = []string{
 	"stun.chat.bilibili.com:3478",
@@ -166,62 +203,70 @@ type Candidate struct {
 }
 
 type PeerInfo struct {
-	ID          string           `json:"id"`
-	Name        string           `json:"name"`
-	OS          string           `json:"os"`
-	Arch        string           `json:"arch"`
-	Online      bool             `json:"online"`
-	ConnectedAt int64            `json:"connected_at,omitempty"`
-	UDPAddr     string           `json:"udp_addr,omitempty"`
-	IPv6Addr    string           `json:"ipv6_addr,omitempty"`
-	Candidates  []Candidate      `json:"candidates,omitempty"`
-	NATType     string           `json:"nat_type,omitempty"`
-	CertSHA256  string           `json:"cert_sha256,omitempty"`
-	AutoMap     bool             `json:"auto_map"`
-	Exposed     []ExposedService `json:"exposed,omitempty"`
-	Links       []LinkStatus     `json:"links,omitempty"`
-	Listeners   []ActiveListener `json:"listeners,omitempty"`
-	LastSeen    int64            `json:"last_seen"`
-	LastIP      string           `json:"last_ip,omitempty"`
+	ID                string           `json:"id"`
+	Name              string           `json:"name"`
+	OS                string           `json:"os"`
+	Arch              string           `json:"arch"`
+	Role              string           `json:"role,omitempty"`
+	Online            bool             `json:"online"`
+	ConnectedAt       int64            `json:"connected_at,omitempty"`
+	UDPAddr           string           `json:"udp_addr,omitempty"`
+	IPv6Addr          string           `json:"ipv6_addr,omitempty"`
+	Candidates        []Candidate      `json:"candidates,omitempty"`
+	NATType           string           `json:"nat_type,omitempty"`
+	CertSHA256        string           `json:"cert_sha256,omitempty"`
+	AutoMap           bool             `json:"auto_map"`
+	DisconnectAll     bool             `json:"disconnect_all,omitempty"`
+	DisconnectedPeers []string         `json:"disconnected_peers,omitempty"`
+	Exposed           []ExposedService `json:"exposed,omitempty"`
+	Links             []LinkStatus     `json:"links,omitempty"`
+	Listeners         []ActiveListener `json:"listeners,omitempty"`
+	LastSeen          int64            `json:"last_seen"`
+	LastIP            string           `json:"last_ip,omitempty"`
 }
 
 type MeshMsg struct {
-	Type           string           `json:"type"`
-	TS             int64            `json:"ts,omitempty"`
-	OS             string           `json:"os,omitempty"`
-	Arch           string           `json:"arch,omitempty"`
-	RepunchSafe    bool             `json:"repunch_safe,omitempty"`
-	UDPAddr        string           `json:"udp_addr,omitempty"`
-	UDPAddrSet     bool             `json:"udp_addr_set,omitempty"`
-	IPv6Addr       string           `json:"ipv6_addr,omitempty"`
-	IPv6AddrSet    bool             `json:"ipv6_addr_set,omitempty"`
-	Candidates     []Candidate      `json:"candidates,omitempty"`
-	CandidatesSet  bool             `json:"candidates_set,omitempty"`
-	NATType        string           `json:"nat_type,omitempty"`
-	CertSHA256     string           `json:"cert_sha256,omitempty"`
-	Exposed        []ExposedService `json:"exposed,omitempty"`
-	Links          []LinkStatus     `json:"links,omitempty"`
-	Listeners      []ActiveListener `json:"listeners,omitempty"`
-	TargetDeviceID string           `json:"target_device_id,omitempty"`
-	FromDeviceID   string           `json:"from_device_id,omitempty"`
-	PeerDeviceID   string           `json:"peer_device_id,omitempty"`
-	PeerUDPAddr    string           `json:"peer_udp_addr,omitempty"`
-	PeerIPv6Addr   string           `json:"peer_ipv6_addr,omitempty"`
-	PeerCandidates []Candidate      `json:"peer_candidates,omitempty"`
-	PeerCert       string           `json:"peer_cert,omitempty"`
-	InitiatorID    string           `json:"initiator_id,omitempty"`
-	Nonce          string           `json:"nonce,omitempty"`
-	SessionID      string           `json:"session_id,omitempty"`
-	SelfDeviceID   string           `json:"self_device_id,omitempty"`
-	SelfName       string           `json:"self_name,omitempty"`
-	AutoMap        bool             `json:"auto_map,omitempty"`
-	AccountKey     string           `json:"account_key,omitempty"`
-	Peers          []PeerInfo       `json:"peers,omitempty"`
-	Rules          []ForwardRuleDTO `json:"rules,omitempty"`
-	Reason         string           `json:"reason,omitempty"`
-	SpeedTestID    string           `json:"speed_test_id,omitempty"`
-	DurationMs     int              `json:"duration_ms,omitempty"`
-	SpeedUpdate    *SpeedTestUpdate `json:"speed_update,omitempty"`
+	Type              string           `json:"type"`
+	TS                int64            `json:"ts,omitempty"`
+	OS                string           `json:"os,omitempty"`
+	Arch              string           `json:"arch,omitempty"`
+	RepunchSafe       bool             `json:"repunch_safe,omitempty"`
+	UDPAddr           string           `json:"udp_addr,omitempty"`
+	UDPAddrSet        bool             `json:"udp_addr_set,omitempty"`
+	IPv6Addr          string           `json:"ipv6_addr,omitempty"`
+	IPv6AddrSet       bool             `json:"ipv6_addr_set,omitempty"`
+	Candidates        []Candidate      `json:"candidates,omitempty"`
+	CandidatesSet     bool             `json:"candidates_set,omitempty"`
+	NATType           string           `json:"nat_type,omitempty"`
+	CertSHA256        string           `json:"cert_sha256,omitempty"`
+	Exposed           []ExposedService `json:"exposed,omitempty"`
+	Links             []LinkStatus     `json:"links,omitempty"`
+	Listeners         []ActiveListener `json:"listeners,omitempty"`
+	TargetDeviceID    string           `json:"target_device_id,omitempty"`
+	FromDeviceID      string           `json:"from_device_id,omitempty"`
+	PeerDeviceID      string           `json:"peer_device_id,omitempty"`
+	PeerUDPAddr       string           `json:"peer_udp_addr,omitempty"`
+	PeerIPv6Addr      string           `json:"peer_ipv6_addr,omitempty"`
+	PeerCandidates    []Candidate      `json:"peer_candidates,omitempty"`
+	PeerCert          string           `json:"peer_cert,omitempty"`
+	InitiatorID       string           `json:"initiator_id,omitempty"`
+	Nonce             string           `json:"nonce,omitempty"`
+	SessionID         string           `json:"session_id,omitempty"`
+	SelfDeviceID      string           `json:"self_device_id,omitempty"`
+	SelfName          string           `json:"self_name,omitempty"`
+	SelfRole          string           `json:"self_role,omitempty"`
+	AutoMap           bool             `json:"auto_map,omitempty"`
+	DisconnectAll     bool             `json:"disconnect_all,omitempty"`
+	DisconnectedPeers []string         `json:"disconnected_peers,omitempty"`
+	Action            string           `json:"action,omitempty"`
+	All               bool             `json:"all,omitempty"`
+	AccountKey        string           `json:"account_key,omitempty"`
+	Peers             []PeerInfo       `json:"peers,omitempty"`
+	Rules             []ForwardRuleDTO `json:"rules,omitempty"`
+	Reason            string           `json:"reason,omitempty"`
+	SpeedTestID       string           `json:"speed_test_id,omitempty"`
+	DurationMs        int              `json:"duration_ms,omitempty"`
+	SpeedUpdate       *SpeedTestUpdate `json:"speed_update,omitempty"`
 }
 
 func streamHMAC(token, target string) []byte {

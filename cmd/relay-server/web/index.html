@@ -411,7 +411,111 @@ button { background: none; border: none; cursor: pointer; }
 .topbar-title-wrap { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
 .page-title { font-size: 18px; font-weight: 650; letter-spacing: -0.02em; }
 .live-summary { font-size: 12.5px; color: var(--ink-2); display: inline-flex; align-items: center; gap: 7px; }
-.topbar-actions { display: flex; align-items: center; gap: 8px; }
+.topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* Cascading Disconnect Menu */
+.menu-wrap { position: relative; display: inline-flex; }
+.menu-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  min-width: 236px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  padding: 5px;
+  box-shadow: 0 12px 32px rgba(17, 22, 34, 0.14);
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.menu-pop.align-right { left: auto; right: 0; }
+.menu-sep { height: 1px; background: var(--line); margin: 4px 6px; }
+.menu-item-wrap { position: relative; }
+.menu-item {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  font-size: 13px;
+  color: var(--ink);
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.menu-item:hover:not(:disabled),
+.menu-item-wrap.open > .menu-item { background: var(--subtle); }
+.menu-item:disabled { opacity: 0.48; cursor: not-allowed; }
+.menu-item.danger { color: var(--danger); }
+.menu-item.danger:hover:not(:disabled) { background: var(--danger-tint); }
+.menu-item-left { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.menu-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu-item-meta { font-size: 11.5px; color: var(--ink-3); flex-shrink: 0; }
+.menu-check { width: 14px; font-size: 12px; font-weight: 700; color: var(--danger); text-align: center; flex-shrink: 0; }
+.submenu-pop {
+  position: absolute;
+  top: -5px;
+  left: calc(100% + 4px);
+  min-width: 248px;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  padding: 5px;
+  box-shadow: 0 12px 32px rgba(17, 22, 34, 0.16);
+  z-index: 46;
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+}
+.submenu-pop::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -8px;
+  width: 10px;
+}
+.submenu-pop.flip-left { left: auto; right: calc(100% + 4px); }
+.submenu-pop.flip-left::before { left: auto; right: -8px; }
+.menu-item-wrap:hover > .submenu-pop,
+.menu-item-wrap.open > .submenu-pop { display: flex; }
+@media (max-width: 680px) {
+  .submenu-pop, .submenu-pop.flip-left {
+    position: static;
+    min-width: 0;
+    margin: 2px 0 4px 12px;
+    box-shadow: none;
+    background: var(--ground);
+  }
+}
+
+/* Role Segmented Control */
+.role-seg {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  padding: 3px;
+  background: var(--subtle);
+  border-radius: 9px;
+}
+.role-btn {
+  height: 31px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-2);
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.role-btn:hover { color: var(--ink); }
+.role-btn.active {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
 
 .workspace {
   padding: 22px 26px 48px;
@@ -1116,8 +1220,15 @@ tbody tr.selected { background: var(--relay-tint); }
 
   <div class="main-col">
     <header class="topbar">
-      <div class="topbar-title-wrap">
+      <div class="topbar-title-wrap" style="align-items:center;">
         <h1 class="page-title" id="viewTitle">设备网络</h1>
+        <div class="menu-wrap" id="closeConnWrap">
+          <button class="btn btn-danger btn-sm" id="btnCloseConnMenu" type="button" aria-haspopup="menu" aria-expanded="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+            关闭连接 ▾
+          </button>
+          <div id="closeConnMenu" class="menu-pop hidden" role="menu"></div>
+        </div>
         <span class="live-summary num" id="liveSummary">正在同步状态...</span>
       </div>
       <div class="topbar-actions">
@@ -1140,6 +1251,7 @@ tbody tr.selected { background: var(--relay-tint); }
           <div class="topo-legend">
             <span class="leg"><span class="leg-sw" style="background:var(--p2p);"></span>P2P 直连</span>
             <span class="leg"><span class="leg-sw" style="border-top:2px dashed var(--relay);height:0;"></span>443 WSS 中转</span>
+            <span class="leg"><span class="leg-sw" style="border-top:2px dotted var(--danger);height:0;"></span>已关闭</span>
             <span class="leg"><span class="leg-sw" style="background:var(--line-strong);"></span>待建连</span>
           </div>
         </div>
@@ -1465,6 +1577,14 @@ tbody tr.selected { background: var(--relay-tint); }
           <label for="apCustomName">设备备注名（可选）</label>
           <input id="apCustomName" class="input" placeholder="例如：家里主力机 / 公司电脑 / 测试机">
         </div>
+        <div class="field">
+          <label for="apDevRole">设备角色</label>
+          <select id="apDevRole" class="select">
+            <option value="both" selected>双向（既可连接他人，也可被他人连接）</option>
+            <option value="connector">连接端（仅主动连接其他被连接端）</option>
+            <option value="target">被连接端（仅对外暴露服务供他人连接）</option>
+          </select>
+        </div>
       </div>
       <div id="approveErr" class="err-text"></div>
     </div>
@@ -1505,6 +1625,8 @@ tbody tr.selected { background: var(--relay-tint); }
     selectedDevId: '',
     confirmUnbindId: '',
     confirmDelUserId: '',
+    closeMenuOpen: false,
+    openSubDevId: '',
     downloads: null,
     dlIdx: 0,
     sse: null,
@@ -1655,6 +1777,207 @@ tbody tr.selected { background: var(--relay-tint); }
     return '<span class="tag tag-relay">' + esc(nat) + '</span>';
   }
 
+  function normalizeRole(role) {
+    if (role === 'connector' || role === 'target') return role;
+    return 'both';
+  }
+  function roleLabel(role) {
+    const r = normalizeRole(role);
+    if (r === 'connector') return '连接端';
+    if (r === 'target') return '被连接端';
+    return '双向';
+  }
+  function roleTag(role) {
+    const r = normalizeRole(role);
+    if (r === 'connector') return '<span class="tag tag-relay">连接端</span>';
+    if (r === 'target') return '<span class="tag tag-p2p">被连接端</span>';
+    return '<span class="tag">双向</span>';
+  }
+  function roleCanConnect(role) {
+    const r = normalizeRole(role);
+    return r === 'both' || r === 'connector';
+  }
+  function roleCanBeConnected(role) {
+    const r = normalizeRole(role);
+    return r === 'both' || r === 'target';
+  }
+  function canDeviceAccess(srcRole, dstRole) {
+    return roleCanConnect(srcRole) && roleCanBeConnected(dstRole);
+  }
+  function canDevicesLink(roleA, roleB) {
+    return canDeviceAccess(roleA, roleB) || canDeviceAccess(roleB, roleA);
+  }
+  function isPairDisconnected(devA, devB) {
+    if (!devA || !devB) return false;
+    if (devA.disconnect_all || devB.disconnect_all) return true;
+    if (Array.isArray(devA.disconnected_peers) && devA.disconnected_peers.includes(devB.id)) return true;
+    if (Array.isArray(devB.disconnected_peers) && devB.disconnected_peers.includes(devA.id)) return true;
+    return false;
+  }
+  function isDevDisconnectedFrom(dev, peerId) {
+    if (!dev) return false;
+    if (dev.disconnect_all) return true;
+    return Array.isArray(dev.disconnected_peers) && dev.disconnected_peers.includes(peerId);
+  }
+  function findLiveLink(dev, peerId) {
+    if (!dev || !Array.isArray(dev.links)) return null;
+    return dev.links.find(lk => lk.peer_id === peerId) || null;
+  }
+
+  async function applyLinkControl(payload, okMsg) {
+    try {
+      await req('/links/control', { method: 'POST', body: JSON.stringify(payload) });
+      toast(okMsg);
+      await loadOverview();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  function closeCloseConnMenu() {
+    state.closeMenuOpen = false;
+    state.openSubDevId = '';
+    $('closeConnMenu').classList.add('hidden');
+    $('btnCloseConnMenu').setAttribute('aria-expanded', 'false');
+  }
+
+  function positionSubmenus() {
+    const menu = $('closeConnMenu');
+    if (menu.classList.contains('hidden')) return;
+    const rect = menu.getBoundingClientRect();
+    const flipLeft = (rect.right + 260) > window.innerWidth;
+    menu.querySelectorAll('.submenu-pop').forEach(sub => {
+      sub.classList.toggle('flip-left', flipLeft);
+    });
+  }
+
+  function renderCloseConnMenu() {
+    const menu = $('closeConnMenu');
+    const devs = state.devices || [];
+    if (!devs.length) {
+      menu.innerHTML = '<button class="menu-item" type="button" disabled><span class="menu-item-name">暂无已绑定设备</span></button>';
+      return;
+    }
+
+    const allClosed = devs.length > 0 && devs.every(d => {
+      if (d.disconnect_all) return true;
+      const peers = devs.filter(o => o.id !== d.id && canDevicesLink(d.role, o.role));
+      return peers.length > 0 && peers.every(o => isPairDisconnected(d, o));
+    });
+
+    const devItemsHtml = devs.map(d => {
+      const peers = devs.filter(o => o.id !== d.id && canDevicesLink(d.role, o.role));
+      const devAllClosed = !!d.disconnect_all || (peers.length > 0 && peers.every(o => isPairDisconnected(d, o)));
+      const openCls = state.openSubDevId === d.id ? ' open' : '';
+
+      let subItems = `<button class="menu-item${devAllClosed ? '' : ' danger'}" type="button" data-lc-action="${devAllClosed ? 'reconnect' : 'disconnect'}" data-lc-dev="${esc(d.id)}" data-lc-all="1">
+        <span class="menu-item-left"><span class="menu-check">${devAllClosed ? '✓' : ''}</span><span class="menu-item-name">${devAllClosed ? '恢复该电脑所有连接' : '关闭该电脑所有连接'}</span></span>
+      </button><div class="menu-sep"></div>`;
+
+      if (!peers.length) {
+        subItems += '<button class="menu-item" type="button" disabled><span class="menu-item-name">暂无可互联对端电脑</span></button>';
+      } else {
+        subItems += peers.map(p => {
+          const closed = isPairDisconnected(d, p);
+          const lk = findLiveLink(d, p.id) || findLiveLink(p, d.id);
+          let meta = p.online ? '在线' : '离线';
+          if (closed) meta = '已关闭 · 恢复';
+          else if (lk && lk.mode === 'p2p') meta = lk.rtt_ms > 0 ? ('P2P ' + lk.rtt_ms + 'ms') : 'P2P';
+          else if (lk && lk.mode === 'relay') meta = lk.rtt_ms > 0 ? ('中转 ' + lk.rtt_ms + 'ms') : '443中转';
+          else if (lk && lk.mode === 'connecting') meta = '连接中';
+          return `<button class="menu-item" type="button" data-lc-action="${closed ? 'reconnect' : 'disconnect'}" data-lc-dev="${esc(d.id)}" data-lc-peer="${esc(p.id)}">
+            <span class="menu-item-left">
+              <span class="menu-check">${closed ? '✓' : ''}</span>
+              <span class="dot ${p.online ? 'dot-on' : 'dot-off'}"></span>
+              <span class="menu-item-name">${esc(p.name)}</span>
+            </span>
+            <span class="menu-item-meta mono num">${esc(meta)}</span>
+          </button>`;
+        }).join('');
+      }
+
+      return `<div class="menu-item-wrap${openCls}" data-sub-wrap="${esc(d.id)}">
+        <button class="menu-item" type="button" data-sub-toggle="${esc(d.id)}">
+          <span class="menu-item-left">
+            <span class="dot ${d.online ? 'dot-on' : 'dot-off'}"></span>
+            <span class="menu-item-name">${esc(d.name)}</span>
+            <span class="menu-item-meta">${esc(roleLabel(d.role))}</span>
+          </span>
+          <span class="menu-item-meta">${devAllClosed ? '已关 ▶' : '▶'}</span>
+        </button>
+        <div class="submenu-pop" role="menu">${subItems}</div>
+      </div>`;
+    }).join('');
+
+    menu.innerHTML = `
+      <button class="menu-item${allClosed ? '' : ' danger'}" type="button" data-lc-action="${allClosed ? 'reconnect' : 'disconnect'}" data-lc-global="1">
+        <span class="menu-item-left">
+          <span class="menu-check">${allClosed ? '✓' : ''}</span>
+          <span class="menu-item-name">${allClosed ? '所有电脑（已关闭 · 点击恢复）' : '所有电脑（关闭全部连接）'}</span>
+        </span>
+      </button>
+      <div class="menu-sep"></div>
+      ${devItemsHtml}
+    `;
+
+    menu.querySelectorAll('[data-sub-toggle]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const id = btn.getAttribute('data-sub-toggle');
+        state.openSubDevId = state.openSubDevId === id ? '' : id;
+        renderCloseConnMenu();
+        positionSubmenus();
+      });
+    });
+
+    menu.querySelectorAll('[data-lc-action]').forEach(btn => {
+      btn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const action = btn.getAttribute('data-lc-action');
+        const isGlobal = btn.getAttribute('data-lc-global') === '1';
+        const devId = btn.getAttribute('data-lc-dev') || '';
+        const peerId = btn.getAttribute('data-lc-peer') || '';
+        const isAll = btn.getAttribute('data-lc-all') === '1';
+        const devMap = new Map(state.devices.map(x => [x.id, x.name]));
+        closeCloseConnMenu();
+        if (isGlobal) {
+          await applyLinkControl({ action, all: true }, action === 'disconnect' ? '已关闭所有电脑之间的连接' : '已恢复所有电脑之间的连接');
+        } else if (isAll) {
+          const dn = devMap.get(devId) || devId;
+          await applyLinkControl({ action, device_id: devId, all: true }, action === 'disconnect' ? ('已关闭「' + dn + '」的所有连接') : ('已恢复「' + dn + '」的所有连接'));
+        } else {
+          const dn = devMap.get(devId) || devId;
+          const pn = devMap.get(peerId) || peerId;
+          await applyLinkControl({ action, device_id: devId, peer_device_id: peerId }, action === 'disconnect' ? ('已关闭 ' + dn + ' ↔ ' + pn + ' 的连接') : ('已恢复 ' + dn + ' ↔ ' + pn + ' 的连接'));
+        }
+      });
+    });
+    positionSubmenus();
+  }
+
+  $('btnCloseConnMenu').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (state.closeMenuOpen) {
+      closeCloseConnMenu();
+      return;
+    }
+    state.closeMenuOpen = true;
+    state.openSubDevId = '';
+    const menu = $('closeConnMenu');
+    const btnRect = $('btnCloseConnMenu').getBoundingClientRect();
+    // Prefer left-aligned so the cascading submenu opens smoothly to the right when space allows.
+    menu.classList.toggle('align-right', (btnRect.left + 260) > window.innerWidth);
+    menu.classList.remove('hidden');
+    $('btnCloseConnMenu').setAttribute('aria-expanded', 'true');
+    renderCloseConnMenu();
+  });
+
+  document.addEventListener('click', (e) => {
+    if (state.closeMenuOpen && !$('closeConnWrap').contains(e.target)) {
+      closeCloseConnMenu();
+    }
+  });
+
   // Navigation
   const VIEW_TITLES = {
     network: '设备网络',
@@ -1801,15 +2124,37 @@ tbody tr.selected { background: var(--relay-tint); }
 
   function buildPairs() {
     const pairs = new Map();
-    const onlineSet = new Set(state.devices.filter(d => d.online).map(d => d.id));
-    const rank = (m) => m === 'p2p' ? 3 : m === 'relay' ? 2 : m === 'connecting' ? 1 : 0;
+    const devMap = new Map(state.devices.map(d => [d.id, d]));
+    const onlineDevs = state.devices.filter(d => d.online);
+    const onlineSet = new Set(onlineDevs.map(d => d.id));
+    const rank = (m) => m === 'p2p' ? 4 : m === 'relay' ? 3 : m === 'connecting' ? 2 : m === 'disconnected' ? 1 : 0;
+
+    // Seed all role-compatible online pairs that are manually closed so they appear clearly.
+    for (let i = 0; i < onlineDevs.length; i++) {
+      for (let j = i + 1; j < onlineDevs.length; j++) {
+        const d1 = onlineDevs[i], d2 = onlineDevs[j];
+        if (!canDevicesLink(d1.role, d2.role)) continue;
+        if (isPairDisconnected(d1, d2)) {
+          const a = d1.id < d2.id ? d1.id : d2.id;
+          const b = d1.id < d2.id ? d2.id : d1.id;
+          pairs.set(a + '|' + b, { a, b, mode: 'disconnected', rtt_ms: 0, connected_since: 0 });
+        }
+      }
+    }
+
     for (const d of state.devices) {
       if (!d.online || !d.links) continue;
       for (const lk of d.links) {
         if (!onlineSet.has(lk.peer_id)) continue;
+        const peer = devMap.get(lk.peer_id);
+        if (!peer || !canDevicesLink(d.role, peer.role)) continue;
         const a = d.id < lk.peer_id ? d.id : lk.peer_id;
         const b = d.id < lk.peer_id ? lk.peer_id : d.id;
         const k = a + '|' + b;
+        if (isPairDisconnected(d, peer)) {
+          pairs.set(k, { a, b, mode: 'disconnected', rtt_ms: 0, connected_since: 0 });
+          continue;
+        }
         const prev = pairs.get(k);
         const since = lk.connected_since || 0;
         if (!prev || rank(lk.mode) > rank(prev.mode)) {
@@ -1833,6 +2178,7 @@ tbody tr.selected { background: var(--relay-tint); }
     const pairs = buildPairs();
     const p2pCount = pairs.filter(p => p.mode === 'p2p').length;
     const relayCount = pairs.filter(p => p.mode === 'relay').length;
+    const closedCount = pairs.filter(p => p.mode === 'disconnected').length;
     const tunnelCount = onlineDevs.reduce((acc, d) => acc + (d.listeners ? d.listeners.length : 0), 0);
 
     $('navDevCount').textContent = devs.length + '/' + state.maxDevices;
@@ -1849,6 +2195,7 @@ tbody tr.selected { background: var(--relay-tint); }
     const parts = [onlineDevs.length + ' 台在线'];
     if (p2pCount > 0) parts.push(p2pCount + ' 条 P2P 直连');
     if (relayCount > 0) parts.push(relayCount + ' 条 443 中转');
+    if (closedCount > 0) parts.push(closedCount + ' 条已关闭');
     if (tunnelCount > 0) parts.push(tunnelCount + ' 个本地入口');
     $('liveSummary').innerHTML = '<span class="dot ' + (onlineDevs.length ? 'dot-on' : 'dot-off') + '"></span>' + esc(parts.join('，'));
 
@@ -1856,6 +2203,7 @@ tbody tr.selected { background: var(--relay-tint); }
     renderDevicesTable();
     renderRulesTables();
     syncSpeedSelectors();
+    if (state.closeMenuOpen) renderCloseConnMenu();
     if (state.selectedDevId) renderDrawer();
   }
 
@@ -1916,13 +2264,17 @@ tbody tr.selected { background: var(--relay-tint); }
       ? { ink: 'var(--p2p)', tint: 'var(--p2p-tint)', line: 'var(--p2p-line)' }
       : kind === 'relay'
         ? { ink: 'var(--relay)', tint: 'var(--relay-tint)', line: 'var(--relay-line)' }
-        : { ink: 'var(--ink-3)', tint: 'var(--surface)', line: 'var(--line-strong)' };
+        : kind === 'disconnected'
+          ? { ink: 'var(--danger)', tint: 'var(--danger-tint)', line: 'var(--danger-line)' }
+          : { ink: 'var(--ink-3)', tint: 'var(--surface)', line: 'var(--line-strong)' };
     const title = kind === 'p2p'
       ? (lk.rtt_ms > 0 ? 'P2P ' + lk.rtt_ms + ' ms' : 'P2P 直连')
       : kind === 'relay'
         ? (lk.rtt_ms > 0 ? '中转 ' + lk.rtt_ms + ' ms' : '443 中转')
-        : (lk.mode === 'connecting' ? '连接中' : '待建连');
-    const since = kind === 'pending' ? 0 : (lk.connected_since || 0);
+        : kind === 'disconnected'
+          ? '已关闭'
+          : (lk.mode === 'connecting' ? '连接中' : '待建连');
+    const since = (kind === 'pending' || kind === 'disconnected') ? 0 : (lk.connected_since || 0);
     const open = `<g data-link-label="1" transform="translate(${x},${y})">`;
     if (since > 0) {
       return open + `
@@ -1998,6 +2350,8 @@ tbody tr.selected { background: var(--relay-tint); }
       } else if (kind === 'relay') {
         out += `<path d="${dPath}" fill="none" stroke="var(--relay)" stroke-width="1.8" stroke-dasharray="5 5"/>`;
         if (animate) out += `<circle r="2.8" fill="var(--relay)"><animateMotion dur="3s" repeatCount="indefinite" path="${dPath}"/></circle>`;
+      } else if (kind === 'disconnected') {
+        out += `<path d="${dPath}" fill="none" stroke="var(--danger)" stroke-width="1.5" stroke-dasharray="2 5" opacity="0.72"/>`;
       } else {
         out += `<path d="${dPath}" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="2 5"/>`;
       }
@@ -2006,7 +2360,7 @@ tbody tr.selected { background: var(--relay-tint); }
 
     for (const item of relayPack.items) drawEdge(item, 'relay', nodeTop, relayNearY - item.lane * laneGap);
     for (const item of belowPack.items) {
-      const kind = item.lk.mode === 'p2p' ? 'p2p' : 'pending';
+      const kind = item.lk.mode === 'p2p' ? 'p2p' : (item.lk.mode === 'disconnected' ? 'disconnected' : 'pending');
       drawEdge(item, kind, nodeBottom, belowNearY + item.lane * laneGap);
     }
     // Labels go last so no line is ever drawn across one.
@@ -2025,7 +2379,7 @@ tbody tr.selected { background: var(--relay-tint); }
       }
       const sel = state.selectedDevId === d.id ? ' selected' : '';
       const shortName = fitNodeLabel(d.name, 10);
-      const osTag = (d.os || 'peer') + '/' + (d.arch || 'amd64');
+      const osTag = (d.os || 'peer') + ' · ' + roleLabel(d.role) + (d.disconnect_all ? ' · 已关' : '');
       out += `<g class="svg-node${sel}" data-node-id="${esc(d.id)}" tabindex="0" role="button" aria-label="查看 ${esc(d.name)} 的端口与详情" transform="translate(${p.x},${p.y})">
         <rect class="pill" x="${-nodeW / 2}" y="${-nodeH / 2}" width="${nodeW}" height="${nodeH}" rx="10" fill="var(--surface)" stroke="${d.online ? 'var(--line-strong)' : 'var(--line)'}" stroke-width="1.3"/>
         <circle cx="${-nodeW / 2 + 16}" cy="-6" r="4" fill="${d.online ? 'var(--p2p)' : 'var(--ink-3)'}" opacity="${d.online ? 1 : 0.45}"/>
@@ -2076,26 +2430,38 @@ tbody tr.selected { background: var(--relay-tint); }
 
     tbody.innerHTML = state.devices.map(d => {
       const sel = state.selectedDevId === d.id ? ' selected' : '';
-      const linkTags = (d.online && d.links && d.links.length)
-        ? d.links.map(lk => {
-            const peer = devMap.get(lk.peer_id);
-            const pname = peer ? peer.name : lk.peer_id;
-            if (lk.mode === 'p2p') {
-              return `<span class="tag tag-p2p num">${esc(pname)} ${lk.rtt_ms > 0 ? lk.rtt_ms + 'ms' : 'P2P'}</span>`;
-            }
-            if (lk.mode === 'relay') {
-              return `<span class="tag tag-relay num">${esc(pname)} 中转${lk.rtt_ms > 0 ? ' ' + lk.rtt_ms + 'ms' : ''}</span>`;
-            }
-            return `<span class="tag">${esc(pname)}</span>`;
-          }).join('')
-        : '<span class="faint">' + (d.online ? '暂无其他在线对端' : '离线') + '</span>';
+      const eligiblePeers = state.devices.filter(o => o.id !== d.id && canDevicesLink(d.role, o.role));
+      const linkParts = [];
+      if (d.online) {
+        for (const p of eligiblePeers) {
+          if (!p.online && !isPairDisconnected(d, p)) continue;
+          const closed = isPairDisconnected(d, p);
+          if (closed) {
+            linkParts.push(`<span class="tag tag-danger">${esc(p.name)} 已关闭</span>`);
+            continue;
+          }
+          const lk = findLiveLink(d, p.id);
+          if (lk && lk.mode === 'p2p') {
+            linkParts.push(`<span class="tag tag-p2p num">${esc(p.name)} ${lk.rtt_ms > 0 ? lk.rtt_ms + 'ms' : 'P2P'}</span>`);
+          } else if (lk && lk.mode === 'relay') {
+            linkParts.push(`<span class="tag tag-relay num">${esc(p.name)} 中转${lk.rtt_ms > 0 ? ' ' + lk.rtt_ms + 'ms' : ''}</span>`);
+          } else if (p.online) {
+            linkParts.push(`<span class="tag">${esc(p.name)}</span>`);
+          }
+        }
+      }
+      const linkTags = linkParts.length
+        ? linkParts.join('')
+        : '<span class="faint">' + (d.online ? (eligiblePeers.length ? '暂无其他在线对端' : '无角色匹配对端') : '离线') + '</span>';
 
-      const expTags = (d.exposed && d.exposed.length)
-        ? d.exposed.map(s => `<span class="tag mono">${esc(s.name)}</span>`).join('')
-        : '<span class="faint">仅主动访问</span>';
+      const expTags = !roleCanBeConnected(d.role)
+        ? '<span class="faint">连接端（不对外暴露）</span>'
+        : ((d.exposed && d.exposed.length)
+            ? d.exposed.map(s => `<span class="tag mono">${esc(s.name)}</span>`).join('')
+            : '<span class="faint">仅主动访问</span>');
 
-      let localEntry = '<span class="faint">-</span>';
-      if (d.online && d.listeners && d.listeners.length) {
+      let localEntry = roleCanConnect(d.role) ? '<span class="faint">-</span>' : '<span class="faint">被连接端（不主动映射）</span>';
+      if (roleCanConnect(d.role) && d.online && d.listeners && d.listeners.length) {
         const shown = d.listeners.slice(0, 2);
         const itemsHtml = shown.map(l => {
           const cp = smartCmd(l);
@@ -2119,7 +2485,7 @@ tbody tr.selected { background: var(--relay-tint); }
           <div class="dev-cell">
             <div class="os-badge">${osIcon(d.os)}</div>
             <div>
-              <div class="dev-title"><span class="dot ${d.online ? 'dot-on' : 'dot-off'}"></span>${esc(d.name)}</div>
+              <div class="dev-title"><span class="dot ${d.online ? 'dot-on' : 'dot-off'}"></span>${esc(d.name)} ${roleTag(d.role)}${d.disconnect_all ? ' <span class="tag tag-danger">已关全部</span>' : ''}</div>
               <div class="dev-sub">${esc(d.os || 'unknown')}/${esc(d.arch || 'amd64')}，${d.online ? '在线' : relTime(d.last_seen)}</div>
             </div>
           </div>
@@ -2180,14 +2546,20 @@ tbody tr.selected { background: var(--relay-tint); }
       $('drSub').textContent = (d.os || 'unknown') + '/' + (d.arch || 'amd64') + ' · ' + (d.online ? '在线' : ('上次在线 ' + relTime(d.last_seen)));
     }
 
-    const exposedHtml = (d.exposed && d.exposed.length)
+    const curRole = normalizeRole(d.role);
+    const exposedNotice = !roleCanBeConnected(curRole)
+      ? '<div style="font-size:12px;color:var(--warn);margin-bottom:8px;">当前角色为「连接端」，已屏蔽对外暴露与入站转发；切换为「被连接端」或「双向」后即可被访问。</div>'
+      : '';
+    const exposedHtml = exposedNotice + ((d.exposed && d.exposed.length)
       ? d.exposed.map(s => `<div class="tunnel-item">
           <div><div class="tunnel-addr mono">${esc(s.name)}</div><div class="tunnel-meta mono">${esc(s.target)}</div></div>
-          <span class="tag">本地白名单</span>
+          <span class="tag">${roleCanBeConnected(curRole) ? '本地白名单' : '连接端已屏蔽'}</span>
         </div>`).join('')
-      : '<div style="font-size:12.5px;color:var(--ink-3);">未暴露本地端口（该设备只作为访问端使用，可在设备目录的 p2p-config.json 中添加暴露服务）。</div>';
+      : '<div style="font-size:12.5px;color:var(--ink-3);">未暴露本地端口（可在设备目录的 p2p-config.json 中添加暴露服务）。</div>');
 
-    const listenersHtml = (d.online && d.listeners && d.listeners.length)
+    const listenersHtml = !roleCanConnect(curRole)
+      ? '<div style="font-size:12.5px;color:var(--ink-3);">当前角色为「被连接端」，不会自动映射其他设备的服务。</div>'
+      : ((d.online && d.listeners && d.listeners.length)
       ? `<div class="entry-card-list">${d.listeners.map(l => {
           const cp = smartCmd(l);
           const target = l.target_device_name || l.target_device_id;
@@ -2209,27 +2581,65 @@ tbody tr.selected { background: var(--relay-tint); }
             </div>
           </div>`;
         }).join('')}</div>`
-      : '<div style="font-size:12.5px;color:var(--ink-3);">当前没有活跃的本机访问入口。</div>';
+      : '<div style="font-size:12.5px;color:var(--ink-3);">当前没有活跃的本机访问入口。</div>');
 
-    const linksHtml = (d.online && d.links && d.links.length)
-      ? d.links.map(lk => {
-          const peer = devMap.get(lk.peer_id);
-          const pname = peer ? peer.name : lk.peer_id;
-          const badge = lk.mode === 'p2p'
-            ? `<span class="tag tag-p2p num">P2P ${lk.rtt_ms > 0 ? lk.rtt_ms + ' ms' : ''}</span>`
-            : (lk.mode === 'relay' ? `<span class="tag tag-relay num">443 中转 ${lk.rtt_ms > 0 ? lk.rtt_ms + ' ms' : ''}</span>` : '<span class="tag">待建连</span>');
-          const stableHtml = lk.connected_since > 0
-            ? `<div class="tunnel-meta" style="margin-top:2px;">已稳定连接 <span class="num" style="color:var(--ink);font-weight:500;" data-since="${lk.connected_since}">${esc(fmtDuration(lk.connected_since))}</span></div>`
+    const eligiblePeers = state.devices.filter(o => o.id !== d.id && canDevicesLink(d.role, o.role));
+    const devAllClosed = !!d.disconnect_all || (eligiblePeers.length > 0 && eligiblePeers.every(o => isPairDisconnected(d, o)));
+    const linksHtml = eligiblePeers.length
+      ? eligiblePeers.map(peer => {
+          const closed = isPairDisconnected(d, peer);
+          const lk = findLiveLink(d, peer.id);
+          let badge = '<span class="tag">离线</span>';
+          let subMeta = peer.online ? '经服务器协调' : ('上次在线 ' + relTime(peer.last_seen));
+          let stableHtml = '';
+          if (closed) {
+            badge = '<span class="tag tag-danger">已关闭</span>';
+            subMeta = isDevDisconnectedFrom(d, peer.id) ? '已手动关闭此连接' : '对端已关闭此连接';
+          } else if (d.online && peer.online) {
+            if (lk && lk.mode === 'p2p') {
+              badge = `<span class="tag tag-p2p num">P2P ${lk.rtt_ms > 0 ? lk.rtt_ms + ' ms' : ''}</span>`;
+              subMeta = lk.remote_udp || 'P2P 直连';
+            } else if (lk && lk.mode === 'relay') {
+              badge = `<span class="tag tag-relay num">443 中转 ${lk.rtt_ms > 0 ? lk.rtt_ms + ' ms' : ''}</span>`;
+              subMeta = '经服务器转发';
+            } else {
+              badge = `<span class="tag">${lk && lk.mode === 'connecting' ? '连接中' : '待建连'}</span>`;
+              subMeta = '等待建连';
+            }
+            if (lk && lk.connected_since > 0) {
+              stableHtml = `<div class="tunnel-meta" style="margin-top:2px;">已稳定连接 <span class="num" style="color:var(--ink);font-weight:500;" data-since="${lk.connected_since}">${esc(fmtDuration(lk.connected_since))}</span></div>`;
+            }
+          }
+          const speedBtn = (!closed && d.online && peer.online)
+            ? `<button class="btn btn-sm" data-dr-speed="${esc(peer.id)}" type="button">测速</button>`
             : '';
+          const linkBtn = closed
+            ? `<button class="btn btn-sm" data-dr-link-act="reconnect" data-dr-peer="${esc(peer.id)}" type="button">恢复连接</button>`
+            : `<button class="btn btn-danger btn-sm" data-dr-link-act="disconnect" data-dr-peer="${esc(peer.id)}" type="button">关闭连接</button>`;
           return `<div class="tunnel-item">
-            <div style="min-width:0;"><div class="tunnel-addr">${esc(pname)}</div><div class="tunnel-meta mono">${esc(lk.remote_udp || '经服务器转发')}</div>${stableHtml}</div>
+            <div style="min-width:0;">
+              <div class="tunnel-addr" style="display:flex;align-items:center;gap:6px;">
+                <span class="dot ${peer.online ? 'dot-on' : 'dot-off'}"></span>
+                <span>${esc(peer.name)}</span>
+                ${roleTag(peer.role)}
+              </div>
+              <div class="tunnel-meta mono">${esc(subMeta)}</div>
+              ${stableHtml}
+            </div>
             <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
               ${badge}
-              <button class="btn btn-sm" data-dr-speed="${esc(lk.peer_id)}" type="button">测速</button>
+              ${speedBtn}
+              ${linkBtn}
             </div>
           </div>`;
         }).join('')
-      : '<div style="font-size:12.5px;color:var(--ink-3);">暂无在线对端链路。</div>';
+      : '<div style="font-size:12.5px;color:var(--ink-3);">暂无角色可互联的对端设备。</div>';
+
+    const roleDescMap = {
+      both: '双向模式：既可主动连接其他设备，也可暴露本机服务供他人连接。',
+      connector: '连接端模式：仅主动访问「被连接端 / 双向」设备，本机不对外暴露任何服务。',
+      target: '被连接端模式：仅暴露本机服务供「连接端 / 双向」访问，不在本机映射其他设备端口。'
+    };
 
     $('drawerBody').innerHTML = `
       <div>
@@ -2238,6 +2648,16 @@ tbody tr.selected { background: var(--relay-tint); }
           <input id="drRenameInput" class="input" value="${esc(d.name)}" maxlength="40" required>
           <button class="btn" type="submit">保存</button>
         </form>
+      </div>
+
+      <div>
+        <div class="sub-label"><span>设备角色</span>${roleTag(curRole)}</div>
+        <div class="role-seg" role="group" aria-label="设备角色">
+          <button class="role-btn${curRole === 'both' ? ' active' : ''}" data-dr-role="both" type="button">双向</button>
+          <button class="role-btn${curRole === 'connector' ? ' active' : ''}" data-dr-role="connector" type="button">连接端</button>
+          <button class="role-btn${curRole === 'target' ? ' active' : ''}" data-dr-role="target" type="button">被连接端</button>
+        </div>
+        <div style="font-size:12px;color:var(--ink-2);margin-top:6px;">${esc(roleDescMap[curRole])}</div>
       </div>
 
       <div class="kv-list">
@@ -2251,11 +2671,11 @@ tbody tr.selected { background: var(--relay-tint); }
         <div class="sub-label">
           <span>自动映射对端服务</span>
           <label class="toggle">
-            <input type="checkbox" id="drAutoMap" ${d.auto_map ? 'checked' : ''}>
+            <input type="checkbox" id="drAutoMap" ${d.auto_map ? 'checked' : ''} ${!roleCanConnect(curRole) ? 'disabled' : ''}>
             <span class="toggle-track"></span>
           </label>
         </div>
-        <div style="font-size:12.5px;color:var(--ink-2);">开启后会自动将同账号其他在线设备的暴露服务绑定到本机可用端口。</div>
+        <div style="font-size:12.5px;color:var(--ink-2);">${roleCanConnect(curRole) ? '开启后会自动将同账号其他可连接设备的暴露服务绑定到本机可用端口。' : '当前为被连接端，自动映射暂不生效（切换为连接端或双向后恢复）。'}</div>
       </div>
 
       <div>
@@ -2264,7 +2684,10 @@ tbody tr.selected { background: var(--relay-tint); }
       </div>
 
       <div>
-        <div class="sub-label">对端链路状态</div>
+        <div class="sub-label">
+          <span>对端链路状态</span>
+          ${eligiblePeers.length || d.disconnect_all ? `<button class="btn ${devAllClosed ? '' : 'btn-danger'} btn-sm" id="drToggleAllLinks" type="button">${devAllClosed ? '恢复全部连接' : '关闭全部连接'}</button>` : ''}
+        </div>
         ${linksHtml}
       </div>
 
@@ -2308,6 +2731,42 @@ tbody tr.selected { background: var(--relay-tint); }
         e.target.checked = !checked;
         toast(err.message, true);
       }
+    });
+
+    $('drawerBody').querySelectorAll('[data-dr-role]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const nextRole = btn.getAttribute('data-dr-role');
+        if (nextRole === curRole) return;
+        try {
+          await req('/devices/' + encodeURIComponent(d.id), { method: 'PATCH', body: JSON.stringify({ role: nextRole }) });
+          toast('已将「' + d.name + '」设为' + roleLabel(nextRole));
+          loadOverview();
+        } catch (err) { toast(err.message, true); }
+      });
+    });
+
+    const toggleAllBtn = $('drToggleAllLinks');
+    if (toggleAllBtn) {
+      toggleAllBtn.addEventListener('click', async () => {
+        const action = devAllClosed ? 'reconnect' : 'disconnect';
+        await applyLinkControl(
+          { action, device_id: d.id, all: true },
+          action === 'disconnect' ? ('已关闭「' + d.name + '」的全部连接') : ('已恢复「' + d.name + '」的全部连接')
+        );
+      });
+    }
+
+    $('drawerBody').querySelectorAll('[data-dr-link-act]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const action = btn.getAttribute('data-dr-link-act');
+        const peerId = btn.getAttribute('data-dr-peer');
+        const peer = devMap.get(peerId);
+        const pname = peer ? peer.name : peerId;
+        await applyLinkControl(
+          { action, device_id: d.id, peer_device_id: peerId },
+          action === 'disconnect' ? ('已关闭 ' + d.name + ' ↔ ' + pname + ' 的连接') : ('已恢复 ' + d.name + ' ↔ ' + pname + ' 的连接')
+        );
+      });
     });
 
     $('drawerBody').querySelectorAll('[data-dr-copy]').forEach(btn => {
@@ -2356,12 +2815,20 @@ tbody tr.selected { background: var(--relay-tint); }
       dstEl.innerHTML = '<option value="">请先绑定设备</option>';
       return;
     }
-    const opts = state.devices.map(d => `<option value="${esc(d.id)}">${esc(d.name)} (${d.online ? '在线' : '离线'})</option>`).join('');
-    srcEl.innerHTML = opts;
-    dstEl.innerHTML = opts;
-    if (prevSrc && state.devices.some(d => d.id === prevSrc)) srcEl.value = prevSrc;
-    if (prevDst && state.devices.some(d => d.id === prevDst)) dstEl.value = prevDst;
-    else if (state.devices.length >= 2) dstEl.selectedIndex = 1;
+    const srcDevs = state.devices.filter(d => roleCanConnect(d.role));
+    const dstDevs = state.devices.filter(d => roleCanBeConnected(d.role));
+    srcEl.innerHTML = srcDevs.length
+      ? srcDevs.map(d => `<option value="${esc(d.id)}">${esc(d.name)} (${esc(roleLabel(d.role))} · ${d.online ? '在线' : '离线'})</option>`).join('')
+      : '<option value="">暂无可用发起端（请设设备为连接端或双向）</option>';
+    dstEl.innerHTML = dstDevs.length
+      ? dstDevs.map(d => `<option value="${esc(d.id)}">${esc(d.name)} (${esc(roleLabel(d.role))} · ${d.online ? '在线' : '离线'})</option>`).join('')
+      : '<option value="">暂无可用目标端（请设设备为被连接端或双向）</option>';
+    if (prevSrc && srcDevs.some(d => d.id === prevSrc)) srcEl.value = prevSrc;
+    if (prevDst && dstDevs.some(d => d.id === prevDst)) dstEl.value = prevDst;
+    else {
+      const diff = dstDevs.find(d => d.id !== srcEl.value);
+      if (diff) dstEl.value = diff.id;
+    }
     updateSvcDatalist();
   }
 
@@ -2494,7 +2961,7 @@ tbody tr.selected { background: var(--relay-tint); }
       $('btnStartSpeed').disabled = true;
       return;
     }
-    const opts = online.map(d => `<option value="${esc(d.id)}">${esc(d.name)} (${esc(d.os || '?')})</option>`).join('');
+    const opts = online.map(d => `<option value="${esc(d.id)}">${esc(d.name)} (${esc(roleLabel(d.role))} · ${esc(d.os || '?')})</option>`).join('');
     srcEl.innerHTML = opts;
     dstEl.innerHTML = opts;
     if (prevSrc && online.some(d => d.id === prevSrc)) srcEl.value = prevSrc;
@@ -2808,6 +3275,7 @@ tbody tr.selected { background: var(--relay-tint); }
       $('apDevOS').textContent = (info.os || '?') + '/' + (info.arch || '?');
       $('apDevMeta').textContent = '来源 IP：' + (info.request_ip || '-') + '，当前配额 ' + state.devices.length + ' / ' + state.maxDevices;
       $('apCustomName').value = info.name || '';
+      $('apDevRole').value = 'both';
       $('approvePreview').classList.remove('hidden');
     } catch (err) {
       $('approveErr').textContent = err.message;
@@ -2822,7 +3290,7 @@ tbody tr.selected { background: var(--relay-tint); }
     try {
       const data = await req('/device/approve', {
         method: 'POST',
-        body: JSON.stringify({ user_code: code, name: $('apCustomName').value.trim() })
+        body: JSON.stringify({ user_code: code, name: $('apCustomName').value.trim(), role: $('apDevRole').value || 'both' })
       });
       closeApproveModal();
       toast('已批准设备「' + data.device.name + '」加入组网');
@@ -2913,7 +3381,8 @@ tbody tr.selected { background: var(--relay-tint); }
 
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (!$('approveModal').classList.contains('hidden')) closeApproveModal();
+      if (state.closeMenuOpen) closeCloseConnMenu();
+      else if (!$('approveModal').classList.contains('hidden')) closeApproveModal();
       else if (state.selectedDevId) closeDrawer();
     }
   });

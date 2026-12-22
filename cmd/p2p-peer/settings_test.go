@@ -3,7 +3,11 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/mindsu-suki/meshlink/internal/peer"
+	"github.com/mindsu-suki/meshlink/internal/proto"
 )
 
 func TestClientSettingsDefaultsAndPersistence(t *testing.T) {
@@ -51,5 +55,49 @@ func TestStartupArgsExcludeCredentials(t *testing.T) {
 		if got[index] != want[index] {
 			t.Fatalf("startup args: got %v want %v", got, want)
 		}
+	}
+}
+
+func TestTrayCloseMenuStateAndStatusText(t *testing.T) {
+	stopped := buildTrayCloseMenuState(false, peer.AppSnapshot{})
+	if !stopped.AllDisabled || !stopped.EmptyVisible || len(stopped.Peers) != 0 {
+		t.Fatalf("unexpected stopped state: %+v", stopped)
+	}
+
+	snap := peer.AppSnapshot{
+		Connected: true,
+		Role:      proto.RoleConnector,
+		Peers: []peer.PeerSnapshot{
+			{ID: "d1", Name: "家里主机", Online: true, Mode: "p2p", RTTMs: 14, LinkAllowed: true},
+			{ID: "d2", Name: "实验室", Online: true, Mode: "disconnected", LinkAllowed: true, Disconnected: true, DisconnectedBySelf: true},
+			{ID: "d3", Name: "另一台连接端", Online: true, Mode: "idle", LinkAllowed: false},
+		},
+	}
+	status := trayStatusText(snap)
+	if !strings.Contains(status, "连接端") || !strings.Contains(status, "1 台在线") || !strings.Contains(status, "1 台已关闭") {
+		t.Fatalf("unexpected trayStatusText: %q", status)
+	}
+
+	menu := buildTrayCloseMenuState(true, snap)
+	if menu.AllChecked || menu.AllDisabled || menu.AllIsReconnect || menu.EmptyVisible {
+		t.Fatalf("unexpected active menu header: %+v", menu)
+	}
+	if len(menu.Peers) != 2 {
+		t.Fatalf("role-incompatible peer should be excluded, got %+v", menu.Peers)
+	}
+	if menu.Peers[0].PeerID != "d1" || menu.Peers[0].Disconnected || !strings.Contains(menu.Peers[0].Title, "P2P 14ms") {
+		t.Fatalf("unexpected peer[0]: %+v", menu.Peers[0])
+	}
+	if menu.Peers[1].PeerID != "d2" || !menu.Peers[1].Disconnected || !strings.Contains(menu.Peers[1].Title, "已关闭") {
+		t.Fatalf("unexpected peer[1]: %+v", menu.Peers[1])
+	}
+
+	snap.DisconnectAll = true
+	allClosed := buildTrayCloseMenuState(true, snap)
+	if !allClosed.AllChecked || !allClosed.AllIsReconnect || allClosed.AllDisabled {
+		t.Fatalf("expected all-closed toggle state, got %+v", allClosed)
+	}
+	if !strings.Contains(trayStatusText(snap), "已关闭所有连接") {
+		t.Fatalf("unexpected disconnect-all status: %q", trayStatusText(snap))
 	}
 }

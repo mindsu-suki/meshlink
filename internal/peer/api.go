@@ -5,6 +5,8 @@ import (
 	"log"
 	"sort"
 	"time"
+
+	"github.com/mindsu-suki/meshlink/internal/proto"
 )
 
 type Options struct {
@@ -28,16 +30,21 @@ func NewApp(cfg *PeerConfig, opts Options) (*App, error) {
 }
 
 type PeerSnapshot struct {
-	ID             string `json:"id"`
-	Name           string `json:"name"`
-	OS             string `json:"os"`
-	Arch           string `json:"arch"`
-	Online         bool   `json:"online"`
-	Mode           string `json:"mode"`
-	RTTMs          int    `json:"rtt_ms"`
-	RemoteUDP      string `json:"remote_udp,omitempty"`
-	RemoteIPv6     string `json:"remote_ipv6,omitempty"`
-	ConnectedSince int64  `json:"connected_since,omitempty"`
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	OS                 string `json:"os"`
+	Arch               string `json:"arch"`
+	Role               string `json:"role,omitempty"`
+	Online             bool   `json:"online"`
+	Mode               string `json:"mode"`
+	RTTMs              int    `json:"rtt_ms"`
+	RemoteUDP          string `json:"remote_udp,omitempty"`
+	RemoteIPv6         string `json:"remote_ipv6,omitempty"`
+	ConnectedSince     int64  `json:"connected_since,omitempty"`
+	LinkAllowed        bool   `json:"link_allowed"`
+	Disconnected       bool   `json:"disconnected"`
+	DisconnectedBySelf bool   `json:"disconnected_by_self"`
+	DisconnectedByPeer bool   `json:"disconnected_by_peer"`
 }
 
 type EntrySnapshot struct {
@@ -53,16 +60,18 @@ type EntrySnapshot struct {
 }
 
 type AppSnapshot struct {
-	Connected  bool            `json:"connected"`
-	Server     string          `json:"server"`
-	DeviceID   string          `json:"device_id"`
-	DeviceName string          `json:"device_name"`
-	Username   string          `json:"username,omitempty"`
-	NATType    string          `json:"nat_type,omitempty"`
-	LocalUDP   string          `json:"local_udp,omitempty"`
-	LocalIPv6  string          `json:"local_ipv6,omitempty"`
-	Peers      []PeerSnapshot  `json:"peers"`
-	Entries    []EntrySnapshot `json:"entries"`
+	Connected     bool            `json:"connected"`
+	Server        string          `json:"server"`
+	DeviceID      string          `json:"device_id"`
+	DeviceName    string          `json:"device_name"`
+	Role          string          `json:"role,omitempty"`
+	DisconnectAll bool            `json:"disconnect_all"`
+	Username      string          `json:"username,omitempty"`
+	NATType       string          `json:"nat_type,omitempty"`
+	LocalUDP      string          `json:"local_udp,omitempty"`
+	LocalIPv6     string          `json:"local_ipv6,omitempty"`
+	Peers         []PeerSnapshot  `json:"peers"`
+	Entries       []EntrySnapshot `json:"entries"`
 }
 
 func (a *peerApp) Snapshot() AppSnapshot {
@@ -72,27 +81,45 @@ func (a *peerApp) Snapshot() AppSnapshot {
 
 	a.meshMu.RLock()
 	selfName := a.selfName
+	selfRole := proto.NormalizeDeviceRole(a.selfRole)
+	disconnectAll := a.disconnectAll
 	natType := a.natType
 	localUDP := a.localUDP
 	localIPv6 := a.localUDP6
 	peers := make([]PeerSnapshot, 0, len(a.peers))
 	peerMap := make(map[string]PeerSnapshot, len(a.peers))
 	for id, pl := range a.peers {
+		roleOK, discSelf, discPeer := a.peerPolicyLocked(pl)
 		pl.mu.Lock()
 		info := pl.info
 		pl.mu.Unlock()
 		st := pl.statusSnapshot()
+		mode := st.Mode
+		rtt := st.RTTMs
+		remUDP := st.RemoteUDP
+		since := st.ConnectedSince
+		if discSelf || discPeer {
+			mode = "disconnected"
+			rtt = 0
+			remUDP = ""
+			since = 0
+		}
 		ps := PeerSnapshot{
-			ID:             id,
-			Name:           info.Name,
-			OS:             info.OS,
-			Arch:           info.Arch,
-			Online:         info.Online,
-			Mode:           st.Mode,
-			RTTMs:          st.RTTMs,
-			RemoteUDP:      st.RemoteUDP,
-			RemoteIPv6:     info.IPv6Addr,
-			ConnectedSince: st.ConnectedSince,
+			ID:                 id,
+			Name:               info.Name,
+			OS:                 info.OS,
+			Arch:               info.Arch,
+			Role:               proto.NormalizeDeviceRole(info.Role),
+			Online:             info.Online,
+			Mode:               mode,
+			RTTMs:              rtt,
+			RemoteUDP:          remUDP,
+			RemoteIPv6:         info.IPv6Addr,
+			ConnectedSince:     since,
+			LinkAllowed:        roleOK,
+			Disconnected:       discSelf || discPeer,
+			DisconnectedBySelf: discSelf,
+			DisconnectedByPeer: discPeer,
 		}
 		peers = append(peers, ps)
 		peerMap[id] = ps
@@ -140,17 +167,51 @@ func (a *peerApp) Snapshot() AppSnapshot {
 	})
 
 	return AppSnapshot{
-		Connected:  connected,
-		Server:     a.cfg.Server,
-		DeviceID:   a.cfg.DeviceID,
-		DeviceName: selfName,
-		Username:   a.cfg.Username,
-		NATType:    natType,
-		LocalUDP:   localUDP,
-		LocalIPv6:  localIPv6,
-		Peers:      peers,
-		Entries:    entries,
+		Connected:     connected,
+		Server:        a.cfg.Server,
+		DeviceID:      a.cfg.DeviceID,
+		DeviceName:    selfName,
+		Role:          selfRole,
+		DisconnectAll: disconnectAll,
+		Username:      a.cfg.Username,
+		NATType:       natType,
+		LocalUDP:      localUDP,
+		LocalIPv6:     localIPv6,
+		Peers:         peers,
+		Entries:       entries,
 	}
+}
+
+// DisconnectPeer closes and pauses the link to a specific peer until reconnected.
+func (a *peerApp) DisconnectPeer(peerID string) {
+	if a.isClosed() || peerID == "" {
+		return
+	}
+	go a.applyLocalLinkControl("disconnect", peerID, false)
+}
+
+// ReconnectPeer restores a previously closed peer link.
+func (a *peerApp) ReconnectPeer(peerID string) {
+	if a.isClosed() || peerID == "" {
+		return
+	}
+	go a.applyLocalLinkControl("reconnect", peerID, false)
+}
+
+// DisconnectAll closes and pauses all peer links while keeping the server control channel connected.
+func (a *peerApp) DisconnectAll() {
+	if a.isClosed() {
+		return
+	}
+	go a.applyLocalLinkControl("disconnect", "", true)
+}
+
+// ReconnectAll restores all paused peer links.
+func (a *peerApp) ReconnectAll() {
+	if a.isClosed() {
+		return
+	}
+	go a.applyLocalLinkControl("reconnect", "", true)
 }
 
 // TriggerRepunch retries online peers without a direct connection.

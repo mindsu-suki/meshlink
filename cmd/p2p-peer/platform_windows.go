@@ -27,7 +27,62 @@ const (
 	instanceMutexName  = "Local\\MeshLinkPeer"
 	statusInterval     = 3 * time.Second
 	autoUpdateInterval = 30 * time.Minute
+	maxTrayPeerSlots   = 8
 )
+
+type trayMenuSlot struct {
+	item     *systray.MenuItem
+	visible  bool
+	title    string
+	tooltip  string
+	checked  bool
+	disabled bool
+	peerID   string
+	isClosed bool
+}
+
+func (s *trayMenuSlot) sync(visible bool, title, tooltip string, checked, disabled bool) {
+	if !visible {
+		if s.visible {
+			s.item.Hide()
+			s.visible = false
+		}
+		return
+	}
+	changed := false
+	if !s.visible || s.title != title {
+		s.item.SetTitle(title)
+		s.title = title
+		changed = true
+	}
+	if !s.visible || s.tooltip != tooltip {
+		s.item.SetTooltip(tooltip)
+		s.tooltip = tooltip
+		changed = true
+	}
+	if !s.visible || s.checked != checked {
+		if checked {
+			s.item.Check()
+		} else {
+			s.item.Uncheck()
+		}
+		s.checked = checked
+		changed = true
+	}
+	if !s.visible || s.disabled != disabled {
+		if disabled {
+			s.item.Disable()
+		} else {
+			s.item.Enable()
+		}
+		s.disabled = disabled
+		changed = true
+	}
+	if !s.visible && !changed {
+		s.item.Show()
+	}
+	s.visible = true
+}
 
 var instanceMutex windows.Handle
 
@@ -200,6 +255,53 @@ func runPlatform(initialApp *peer.App, consoleURL string, opts platformOptions) 
 		autoConnect := systray.AddMenuItemCheckbox("自动连接", "启动时自动连接，取消后立即断开当前连接", opts.Settings.AutoConnect)
 		autoUpdate := systray.AddMenuItemCheckbox("自动更新", "启动时及每 30 分钟检查，发现新版后自动下载并重启", opts.Settings.AutoUpdate)
 		systray.AddSeparator()
+		closeConnMenu := systray.AddMenuItem("关闭连接", "指定关闭某台电脑或所有电脑的连接")
+		closeAllItem := closeConnMenu.AddSubMenuItem("所有电脑", "关闭本机与所有电脑的连接")
+		closeConnMenu.AddSeparator()
+		emptyPeerItem := closeConnMenu.AddSubMenuItem("正在连接服务器…", "当前没有可操作的对端电脑")
+		emptyPeerItem.Disable()
+		closeAllSlot := &trayMenuSlot{
+			item:    closeAllItem,
+			visible: true,
+			title:   "所有电脑",
+			tooltip: "关闭本机与所有电脑的连接",
+		}
+		emptyPeerSlot := &trayMenuSlot{
+			item:     emptyPeerItem,
+			visible:  true,
+			title:    "正在连接服务器…",
+			tooltip:  "当前没有可操作的对端电脑",
+			disabled: true,
+		}
+		peerSlots := make([]*trayMenuSlot, maxTrayPeerSlots)
+		peerClickCh := make(chan int, maxTrayPeerSlots)
+		for i := 0; i < maxTrayPeerSlots; i++ {
+			sub := closeConnMenu.AddSubMenuItem("对端电脑", "")
+			sub.Hide()
+			peerSlots[i] = &trayMenuSlot{
+				item:    sub,
+				visible: false,
+				title:   "对端电脑",
+			}
+			slotIdx := i
+			go func(ch <-chan struct{}, idx int) {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case _, ok := <-ch:
+						if !ok {
+							return
+						}
+						select {
+						case peerClickCh <- idx:
+						case <-ctx.Done():
+							return
+						}
+					}
+				}
+			}(sub.ClickedCh, slotIdx)
+		}
 		repunch := systray.AddMenuItem("重新打洞", "重试尚未直连的对端")
 		checkUpdate := systray.AddMenuItem("立即检查更新", "立即从服务端检查并下载新版本")
 		openLog := systray.AddMenuItem("打开日志目录", "打开日志文件所在目录")
@@ -212,11 +314,37 @@ func runPlatform(initialApp *peer.App, consoleURL string, opts platformOptions) 
 			if app == nil {
 				status.SetTitle("自动连接已关闭")
 				systray.SetTooltip("MeshLink · 自动连接已关闭")
+				menuState := buildTrayCloseMenuState(false, peer.AppSnapshot{})
+				closeAllSlot.isClosed = menuState.AllIsReconnect
+				closeAllSlot.sync(true, menuState.AllTitle, menuState.AllTooltip, menuState.AllChecked, menuState.AllDisabled)
+				emptyPeerSlot.sync(menuState.EmptyVisible, menuState.EmptyTitle, menuState.EmptyTitle, false, true)
+				for _, slot := range peerSlots {
+					slot.peerID = ""
+					slot.isClosed = false
+					slot.sync(false, "", "", false, false)
+				}
 				return
 			}
 			snapshot := app.Snapshot()
-			status.SetTitle(statusText(snapshot.Connected, onlinePeers(snapshot)))
-			systray.SetTooltip("MeshLink · " + statusText(snapshot.Connected, onlinePeers(snapshot)))
+			line := trayStatusText(snapshot)
+			status.SetTitle(line)
+			systray.SetTooltip("MeshLink · " + line)
+			menuState := buildTrayCloseMenuState(true, snapshot)
+			closeAllSlot.isClosed = menuState.AllIsReconnect
+			closeAllSlot.sync(true, menuState.AllTitle, menuState.AllTooltip, menuState.AllChecked, menuState.AllDisabled)
+			emptyPeerSlot.sync(menuState.EmptyVisible, menuState.EmptyTitle, menuState.EmptyTitle, false, true)
+			for i, slot := range peerSlots {
+				if i < len(menuState.Peers) {
+					entry := menuState.Peers[i]
+					slot.peerID = entry.PeerID
+					slot.isClosed = entry.Disconnected
+					slot.sync(true, entry.Title, entry.Tooltip, entry.Disconnected, false)
+				} else {
+					slot.peerID = ""
+					slot.isClosed = false
+					slot.sync(false, "", "", false, false)
+				}
+			}
 		}
 
 		setChecked := func(item *systray.MenuItem, checked bool) {
@@ -244,6 +372,15 @@ func runPlatform(initialApp *peer.App, consoleURL string, opts platformOptions) 
 			defer updateTicker.Stop()
 			connectDone := make(chan connectResult, 1)
 			updateDone := make(chan updateResult, 1)
+			statusRefresh := make(chan struct{}, 2)
+			scheduleStatusRefresh := func() {
+				time.AfterFunc(150*time.Millisecond, func() {
+					select {
+					case statusRefresh <- struct{}{}:
+					default:
+					}
+				})
+			}
 			connecting := false
 			checking := false
 			beginUpdateCheck := func(automatic bool) {
@@ -284,6 +421,29 @@ func runPlatform(initialApp *peer.App, consoleURL string, opts platformOptions) 
 					}
 				case <-ticker.C:
 					updateStatus()
+				case <-statusRefresh:
+					updateStatus()
+				case <-closeAllItem.ClickedCh:
+					if app != nil && !closeAllSlot.disabled {
+						if closeAllSlot.isClosed {
+							app.ReconnectAll()
+						} else {
+							app.DisconnectAll()
+						}
+						scheduleStatusRefresh()
+					}
+				case slotIdx := <-peerClickCh:
+					if app != nil && slotIdx >= 0 && slotIdx < len(peerSlots) {
+						slot := peerSlots[slotIdx]
+						if slot.visible && slot.peerID != "" {
+							if slot.isClosed {
+								app.ReconnectPeer(slot.peerID)
+							} else {
+								app.DisconnectPeer(slot.peerID)
+							}
+							scheduleStatusRefresh()
+						}
+					}
 				case <-updateTicker.C:
 					if opts.Settings.AutoUpdate && !connecting {
 						beginUpdateCheck(true)

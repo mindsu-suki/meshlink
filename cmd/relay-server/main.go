@@ -197,6 +197,14 @@ type relayPair struct {
 	pairedCh  chan struct{}
 }
 
+type activeRelayBridge struct {
+	userID string
+	devA   string
+	devB   string
+	wsA    *websocket.Conn
+	wsB    *websocket.Conn
+}
+
 type sseEvent struct {
 	name string
 	data string
@@ -231,6 +239,9 @@ type appServer struct {
 
 	relayMu sync.Mutex
 	relays  map[string]*relayPair
+
+	activeRelayMu sync.Mutex
+	activeRelays  map[string]*activeRelayBridge
 }
 
 func newAppServer(st *store.Store, prefix, legacyToken, downloadDir string, allowRegister bool) *appServer {
@@ -253,6 +264,7 @@ func newAppServer(st *store.Store, prefix, legacyToken, downloadDir string, allo
 		activeSpeed:   make(map[string]time.Time),
 		hashCache:     make(map[string]cachedHash),
 		relays:        make(map[string]*relayPair),
+		activeRelays:  make(map[string]*activeRelayBridge),
 	}
 }
 
@@ -375,18 +387,51 @@ func (s *appServer) emitSSE(userID, eventName, payload string) {
 
 func (s *appServer) buildPeersInfo(userID string) []proto.PeerInfo {
 	devs := s.store.ListUserDevices(userID)
+	devByID := make(map[string]store.Device, len(devs))
+	for _, d := range devs {
+		devByID[d.ID] = d
+	}
+	isPeerDisallowed := func(dev store.Device, peerID string) (roleOK bool, disconnected bool) {
+		peerDev, ok := devByID[peerID]
+		if !ok {
+			return false, false
+		}
+		roleOK = proto.CanDevicesLink(dev.Role, peerDev.Role)
+		disconnected = dev.DisconnectAll || peerDev.DisconnectAll
+		if !disconnected {
+			for _, id := range dev.DisconnectedPeers {
+				if id == peerID {
+					disconnected = true
+					break
+				}
+			}
+		}
+		if !disconnected {
+			for _, id := range peerDev.DisconnectedPeers {
+				if id == dev.ID {
+					disconnected = true
+					break
+				}
+			}
+		}
+		return roleOK, disconnected
+	}
+
 	s.meshMu.RLock()
 	liveMap := s.peers[userID]
 	out := make([]proto.PeerInfo, 0, len(devs))
 	for _, d := range devs {
 		pi := proto.PeerInfo{
-			ID:       d.ID,
-			Name:     d.Name,
-			OS:       d.OS,
-			Arch:     d.Arch,
-			AutoMap:  d.AutoMap,
-			LastSeen: d.LastSeenAt.Unix(),
-			LastIP:   d.LastIP,
+			ID:                d.ID,
+			Name:              d.Name,
+			OS:                d.OS,
+			Arch:              d.Arch,
+			Role:              proto.NormalizeDeviceRole(d.Role),
+			AutoMap:           d.AutoMap,
+			DisconnectAll:     d.DisconnectAll,
+			DisconnectedPeers: append([]string(nil), d.DisconnectedPeers...),
+			LastSeen:          d.LastSeenAt.Unix(),
+			LastIP:            d.LastIP,
 		}
 		if lp, ok := liveMap[d.ID]; ok {
 			pi.Online = true
@@ -405,7 +450,25 @@ func (s *appServer) buildPeersInfo(userID string) []proto.PeerInfo {
 			pi.NATType = lp.natType
 			pi.CertSHA256 = lp.cert
 			pi.Exposed = append([]proto.ExposedService(nil), lp.exposed...)
-			pi.Links = append([]proto.LinkStatus(nil), lp.links...)
+			if len(lp.links) > 0 {
+				filtered := make([]proto.LinkStatus, 0, len(lp.links))
+				for _, lk := range lp.links {
+					roleOK, disconnected := isPeerDisallowed(d, lk.PeerID)
+					if !roleOK {
+						continue
+					}
+					if disconnected {
+						lk.Mode = "disconnected"
+						lk.RTTMs = 0
+						lk.RemoteUDP = ""
+						lk.ConnectedSince = 0
+						lk.PathKind = ""
+						lk.RTTHistory = nil
+					}
+					filtered = append(filtered, lk)
+				}
+				pi.Links = filtered
+			}
 			pi.Listeners = append([]proto.ActiveListener(nil), lp.listeners...)
 			pi.LastSeen = time.Now().Unix()
 		}
@@ -454,16 +517,63 @@ func (s *appServer) broadcastMeshState(userID string) {
 	for _, lp := range targets {
 		selfInfo := peerIndex[lp.deviceID]
 		_ = lp.sendJSON(proto.MeshMsg{
-			Type:         "mesh_state",
-			SelfDeviceID: lp.deviceID,
-			SelfName:     selfInfo.Name,
-			AutoMap:      selfInfo.AutoMap,
-			AccountKey:   u.AccountKey,
-			Peers:        peers,
-			Rules:        rules,
+			Type:              "mesh_state",
+			SelfDeviceID:      lp.deviceID,
+			SelfName:          selfInfo.Name,
+			SelfRole:          selfInfo.Role,
+			AutoMap:           selfInfo.AutoMap,
+			DisconnectAll:     selfInfo.DisconnectAll,
+			DisconnectedPeers: selfInfo.DisconnectedPeers,
+			AccountKey:        u.AccountKey,
+			Peers:             peers,
+			Rules:             rules,
 		})
 	}
 	s.notifySSE(userID)
+}
+
+func (s *appServer) closeDisallowedRelays(userID string) {
+	var toClose []*websocket.Conn
+
+	s.activeRelayMu.Lock()
+	for sid, br := range s.activeRelays {
+		if br.userID != userID {
+			continue
+		}
+		exists, roleOK, disc := s.store.CheckPairLinkPolicy(userID, br.devA, br.devB)
+		if !exists || !roleOK || disc {
+			delete(s.activeRelays, sid)
+			if br.wsA != nil {
+				toClose = append(toClose, br.wsA)
+			}
+			if br.wsB != nil {
+				toClose = append(toClose, br.wsB)
+			}
+		}
+	}
+	s.activeRelayMu.Unlock()
+
+	s.relayMu.Lock()
+	for sid, rp := range s.relays {
+		if rp.userID != userID {
+			continue
+		}
+		exists, roleOK, disc := s.store.CheckPairLinkPolicy(userID, rp.devA, rp.devB)
+		if !exists || !roleOK || disc {
+			delete(s.relays, sid)
+			rp.mu.Lock()
+			if !rp.paired && rp.firstWS != nil {
+				toClose = append(toClose, rp.firstWS)
+				rp.firstWS = nil
+			}
+			rp.mu.Unlock()
+		}
+	}
+	s.relayMu.Unlock()
+
+	for _, ws := range toClose {
+		_ = ws.Close()
+	}
 }
 
 func (s *appServer) revokeLiveDevice(userID, deviceID, reason string) {
@@ -559,6 +669,8 @@ func (s *appServer) handler() http.Handler {
 			s.handleSSE(w, r)
 		case p == "/api/speedtest" && r.Method == http.MethodPost:
 			s.handleSpeedTestStart(w, r)
+		case p == "/api/links/control" && r.Method == http.MethodPost:
+			s.handleLinkControl(w, r)
 		case strings.HasPrefix(p, "/api/devices/") && strings.HasSuffix(p, "/repunch") && r.Method == http.MethodPost:
 			id := strings.TrimSuffix(strings.TrimPrefix(p, "/api/devices/"), "/repunch")
 			s.handleDeviceRepunch(w, r, id)
@@ -939,12 +1051,13 @@ func (s *appServer) handleDeviceCodeApprove(w http.ResponseWriter, r *http.Reque
 	var body struct {
 		UserCode string `json:"user_code"`
 		Name     string `json:"name"`
+		Role     string `json:"role"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "无效请求")
 		return
 	}
-	dev, err := s.store.ApproveDeviceAuthCode(u.ID, body.UserCode, body.Name)
+	dev, err := s.store.ApproveDeviceAuthCodeWithRole(u.ID, body.UserCode, body.Name, body.Role)
 	if err != nil {
 		status := http.StatusBadRequest
 		if errors.Is(err, store.ErrDeviceLimit) {
@@ -1060,6 +1173,19 @@ func (s *appServer) handleSpeedTestStart(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusBadRequest, "两端设备必须均处于在线状态")
 		return
 	}
+	exists, roleOK, disc := s.store.CheckPairLinkPolicy(u.ID, body.SourceDeviceID, body.TargetDeviceID)
+	if !exists {
+		writeErr(w, http.StatusBadRequest, "所选设备不存在")
+		return
+	}
+	if !roleOK {
+		writeErr(w, http.StatusBadRequest, "两端设备角色配置不允许互联，无法测速")
+		return
+	}
+	if disc {
+		writeErr(w, http.StatusBadRequest, "两端设备连接已关闭，请先恢复连接后再测速")
+		return
+	}
 
 	now := time.Now()
 	s.speedMu.Lock()
@@ -1093,6 +1219,43 @@ func (s *appServer) handleSpeedTestStart(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+func (s *appServer) handleLinkControl(w http.ResponseWriter, r *http.Request) {
+	u, ok := s.authUserFromRequest(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "请先登录")
+		return
+	}
+	var body struct {
+		Action       string `json:"action"`
+		DeviceID     string `json:"device_id"`
+		PeerDeviceID string `json:"peer_device_id"`
+		All          bool   `json:"all"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, http.StatusBadRequest, "无效请求")
+		return
+	}
+	var err error
+	if body.DeviceID == "" && body.All {
+		err = s.store.SetAccountLinkPolicy(u.ID, body.Action)
+	} else {
+		err = s.store.SetDeviceLinkPolicy(u.ID, body.DeviceID, body.Action, body.PeerDeviceID, body.All)
+	}
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, store.ErrNotFound) {
+			status = http.StatusNotFound
+		}
+		writeErr(w, status, err.Error())
+		return
+	}
+	log.Printf("[link] user=%s web action=%s device=%s peer=%s all=%v",
+		u.Username, body.Action, body.DeviceID, body.PeerDeviceID, body.All)
+	s.closeDisallowedRelays(u.ID)
+	s.broadcastMeshState(u.ID)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (s *appServer) handleDeviceUpdate(w http.ResponseWriter, r *http.Request, deviceID string) {
 	u, ok := s.authUserFromRequest(r)
 	if !ok {
@@ -1102,15 +1265,23 @@ func (s *appServer) handleDeviceUpdate(w http.ResponseWriter, r *http.Request, d
 	var body struct {
 		Name    *string `json:"name"`
 		AutoMap *bool   `json:"auto_map"`
+		Role    *string `json:"role"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "无效请求")
 		return
 	}
-	dev, err := s.store.UpdateDevice(u.ID, deviceID, body.Name, body.AutoMap)
+	dev, err := s.store.UpdateDevice(u.ID, deviceID, body.Name, body.AutoMap, body.Role)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, err.Error())
+		status := http.StatusNotFound
+		if errors.Is(err, store.ErrInvalidInput) {
+			status = http.StatusBadRequest
+		}
+		writeErr(w, status, err.Error())
 		return
+	}
+	if body.Role != nil {
+		s.closeDisallowedRelays(u.ID)
 	}
 	s.broadcastMeshState(u.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"device": dev})
@@ -1127,6 +1298,7 @@ func (s *appServer) handleDeviceDelete(w http.ResponseWriter, r *http.Request, d
 		return
 	}
 	s.revokeLiveDevice(u.ID, deviceID, "设备已被控制台解绑")
+	s.closeDisallowedRelays(u.ID)
 	s.broadcastMeshState(u.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1579,8 +1751,21 @@ func (s *appServer) handleMeshWS(w http.ResponseWriter, r *http.Request) {
 				s.emitSSE(user.ID, "speedtest", string(raw))
 			}
 
+		case "link_control":
+			if err := s.store.SetDeviceLinkPolicy(user.ID, dev.ID, msg.Action, msg.PeerDeviceID, msg.All); err != nil {
+				log.Printf("[link] user=%s device=%s link_control rejected: %v", user.Username, dev.ID, err)
+				continue
+			}
+			log.Printf("[link] user=%s device=%s(%s) action=%s peer=%s all=%v",
+				user.Username, dev.Name, dev.ID, msg.Action, msg.PeerDeviceID, msg.All)
+			s.closeDisallowedRelays(user.ID)
+			s.broadcastMeshState(user.ID)
+
 		case "punch_req":
 			if msg.TargetDeviceID == "" || msg.TargetDeviceID == dev.ID {
+				continue
+			}
+			if exists, roleOK, disc := s.store.CheckPairLinkPolicy(user.ID, dev.ID, msg.TargetDeviceID); !exists || !roleOK || disc {
 				continue
 			}
 			s.meshMu.RLock()
@@ -1633,6 +1818,9 @@ func (s *appServer) handleMeshWS(w http.ResponseWriter, r *http.Request) {
 			if msg.TargetDeviceID == "" || msg.TargetDeviceID == dev.ID || msg.SessionID == "" || len(msg.SessionID) > 64 {
 				continue
 			}
+			if exists, roleOK, disc := s.store.CheckPairLinkPolicy(user.ID, dev.ID, msg.TargetDeviceID); !exists || !roleOK || disc {
+				continue
+			}
 			s.meshMu.RLock()
 			target := s.peers[user.ID][msg.TargetDeviceID]
 			s.meshMu.RUnlock()
@@ -1681,6 +1869,10 @@ func (s *appServer) handleMeshRelayWS(w http.ResponseWriter, r *http.Request) {
 		// upgrade WS, register relayPair FIRST, and only then notify target via control WS.
 		if targetID == dev.ID {
 			http.Error(w, "invalid target", http.StatusBadRequest)
+			return
+		}
+		if exists, roleOK, disc := s.store.CheckPairLinkPolicy(user.ID, dev.ID, targetID); !exists || !roleOK || disc {
+			http.Error(w, "link disabled by policy", http.StatusForbidden)
 			return
 		}
 		s.meshMu.RLock()
@@ -1747,6 +1939,10 @@ func (s *appServer) handleMeshRelayWS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid relay session", http.StatusForbidden)
 		return
 	}
+	if pairOK, roleOK, disc := s.store.CheckPairLinkPolicy(user.ID, rp.devA, rp.devB); !pairOK || !roleOK || disc {
+		http.Error(w, "link disabled by policy", http.StatusForbidden)
+		return
+	}
 
 	ws, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -1811,6 +2007,28 @@ func (s *appServer) handleMeshRelayWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[mesh-relay] user=%s paired %s <-> %s sid=%s", user.Username, rp.devA, rp.devB, sid[:min(8, len(sid))])
+	bridge := &activeRelayBridge{
+		userID: user.ID,
+		devA:   rp.devA,
+		devB:   rp.devB,
+		wsA:    ws,
+		wsB:    peerWS,
+	}
+	s.activeRelayMu.Lock()
+	s.activeRelays[sid] = bridge
+	s.activeRelayMu.Unlock()
+	defer func() {
+		s.activeRelayMu.Lock()
+		if s.activeRelays[sid] == bridge {
+			delete(s.activeRelays, sid)
+		}
+		s.activeRelayMu.Unlock()
+	}()
+	if pairOK, roleOK, disc := s.store.CheckPairLinkPolicy(user.ID, rp.devA, rp.devB); !pairOK || !roleOK || disc {
+		_ = peerWS.Close()
+		_ = ws.Close()
+		return
+	}
 	bridgeWS(ws, peerWS)
 	log.Printf("[mesh-relay] user=%s closed sid=%s", user.Username, sid[:min(8, len(sid))])
 }
