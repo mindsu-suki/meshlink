@@ -2331,8 +2331,22 @@ tbody tr.selected { background: var(--relay-tint); }
     const hubLabel = hubHost.length > 28 ? hubHost.slice(0, 27) + '…' : hubHost;
     const animate = !(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
 
-    let out = '';
+    let out = `<defs>
+      <marker id="topoArrowP2P" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--p2p)"/>
+      </marker>
+      <marker id="topoArrowRelay" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--relay)"/>
+      </marker>
+      <marker id="topoArrowPending" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--line-strong)"/>
+      </marker>
+      <marker id="topoArrowClosed" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--danger)"/>
+      </marker>
+    </defs>`;
     const labels = [];
+    const devMap = new Map(state.devices.map(d => [d.id, d]));
 
     // Relay & signaling rail, kept out of the mesh so it never hides links.
     out += `<g data-hub="1">
@@ -2342,20 +2356,41 @@ tbody tr.selected { background: var(--relay-tint); }
     </g>`;
 
     const drawEdge = (item, kind, anchorY, apexY) => {
-      const p1 = devPos.get(item.lk.a), p2 = devPos.get(item.lk.b);
-      const dPath = edgeCurve(p1.x, p2.x, anchorY, apexY);
-      if (kind === 'p2p') {
-        out += `<path d="${dPath}" fill="none" stroke="var(--p2p)" stroke-width="2"/>`;
-        if (animate) out += `<circle r="3.2" fill="var(--p2p)"><animateMotion dur="2.2s" repeatCount="indefinite" path="${dPath}"/></circle>`;
-      } else if (kind === 'relay') {
-        out += `<path d="${dPath}" fill="none" stroke="var(--relay)" stroke-width="1.8" stroke-dasharray="5 5"/>`;
-        if (animate) out += `<circle r="2.8" fill="var(--relay)"><animateMotion dur="3s" repeatCount="indefinite" path="${dPath}"/></circle>`;
-      } else if (kind === 'disconnected') {
-        out += `<path d="${dPath}" fill="none" stroke="var(--danger)" stroke-width="1.5" stroke-dasharray="2 5" opacity="0.72"/>`;
-      } else {
-        out += `<path d="${dPath}" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="2 5"/>`;
+      const devA = devMap.get(item.lk.a), devB = devMap.get(item.lk.b);
+      const aToB = devA && devB ? canDeviceAccess(devA.role, devB.role) : true;
+      const bToA = devA && devB ? canDeviceAccess(devB.role, devA.role) : true;
+      let fromId = item.lk.a, toId = item.lk.b;
+      const bidirectional = aToB && bToA;
+      if (!aToB && bToA) {
+        fromId = item.lk.b;
+        toId = item.lk.a;
       }
-      labels.push(linkLabelMarkup(item.lk, kind, (p1.x + p2.x) / 2, apexY));
+      const pFrom = devPos.get(fromId), pTo = devPos.get(toId);
+      const dPath = edgeCurve(pFrom.x, pTo.x, anchorY, apexY);
+      const dRev = edgeCurve(pTo.x, pFrom.x, anchorY, apexY);
+      const markerAttr = (id) => bidirectional ? '' : ` marker-end="url(#${id})"`;
+      if (kind === 'p2p') {
+        out += `<path d="${dPath}" fill="none" stroke="var(--p2p)" stroke-width="2"${markerAttr('topoArrowP2P')}/>`;
+        if (animate) {
+          out += `<circle r="3.2" fill="var(--p2p)"><animateMotion dur="2.2s" repeatCount="indefinite" path="${dPath}"/></circle>`;
+          if (bidirectional) {
+            out += `<circle r="3.2" fill="var(--p2p)"><animateMotion dur="2.2s" begin="-1.1s" repeatCount="indefinite" path="${dRev}"/></circle>`;
+          }
+        }
+      } else if (kind === 'relay') {
+        out += `<path d="${dPath}" fill="none" stroke="var(--relay)" stroke-width="1.8" stroke-dasharray="5 5"${markerAttr('topoArrowRelay')}/>`;
+        if (animate) {
+          out += `<circle r="2.8" fill="var(--relay)"><animateMotion dur="3s" repeatCount="indefinite" path="${dPath}"/></circle>`;
+          if (bidirectional) {
+            out += `<circle r="2.8" fill="var(--relay)"><animateMotion dur="3s" begin="-1.5s" repeatCount="indefinite" path="${dRev}"/></circle>`;
+          }
+        }
+      } else if (kind === 'disconnected') {
+        out += `<path d="${dPath}" fill="none" stroke="var(--danger)" stroke-width="1.5" stroke-dasharray="2 5" opacity="0.72"${markerAttr('topoArrowClosed')}/>`;
+      } else {
+        out += `<path d="${dPath}" fill="none" stroke="var(--line-strong)" stroke-width="1.5" stroke-dasharray="2 5"${markerAttr('topoArrowPending')}/>`;
+      }
+      labels.push(linkLabelMarkup(item.lk, kind, (pFrom.x + pTo.x) / 2, apexY));
     };
 
     for (const item of relayPack.items) drawEdge(item, 'relay', nodeTop, relayNearY - item.lane * laneGap);
